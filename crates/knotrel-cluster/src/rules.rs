@@ -548,9 +548,7 @@ pub(crate) fn request_move(
             "the graph is on the destination already".to_owned(),
         ));
     }
-    if entry.value.replica_set.is_some() {
-        return conflict(Conflict::GraphReplicated);
-    }
+    check_switchover(&entry.value, &request.destination)?;
     if open_migration(view, &request.graph).is_some() {
         return conflict(Conflict::MigrationOpen);
     }
@@ -757,6 +755,15 @@ pub(crate) fn set_replicas(
     }
     check_revision(entry.revision, change.expected)?;
     let old = entry.value.replica_set.as_ref();
+    // During a switchover only the in-sync set changes: its destination stays
+    // a replica.
+    let same_replicas = |old: &ReplicaSet| {
+        let new = change.set.as_ref();
+        new.is_some_and(|new| new.replicas == old.replicas)
+    };
+    if old.is_some_and(|old| !same_replicas(old)) && open_migration(view, &change.graph).is_some() {
+        return conflict(Conflict::MigrationOpen);
+    }
     if let Some(set) = &change.set {
         if old.is_none() {
             if open_migration(view, &change.graph).is_some() {
@@ -929,6 +936,16 @@ fn check_source_current(view: &impl View, record: &MigrationRecord) -> ControlPl
     Ok(())
 }
 
+/// A replicated graph moves by a switchover to a replica that is in sync
+/// (ADR 0042 decision 4), not by a copy to any node.
+fn check_switchover(entry: &CatalogEntry, destination: &ClusterNodeId) -> ControlPlaneResult<()> {
+    match &entry.replica_set {
+        Some(set) if !set.replicas.contains(destination) => conflict(Conflict::GraphReplicated),
+        Some(set) if !set.in_sync.contains(destination) => conflict(Conflict::NotInSync),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn begin_migration(
     view: &impl View,
     request: NewMigration,
@@ -949,11 +966,7 @@ pub(crate) fn begin_migration(
             owner: entry.value.owner.clone(),
         });
     }
-    // A replicated graph moves by a switchover to one of its replicas
-    // (ADR 0042 decision 4), not by a copy.
-    if entry.value.replica_set.is_some() {
-        return conflict(Conflict::GraphReplicated);
-    }
+    check_switchover(&entry.value, &request.destination)?;
     let epoch = entry.value.epoch;
     if !holds_claim(view, &request.graph, &request.source, epoch) {
         return conflict(Conflict::ClaimNotHeld);
@@ -1019,6 +1032,14 @@ pub(crate) fn commit_migration(
     let mut value = record.value.clone();
     check_source_current(view, &value)?;
     let mut entry = entry(view, graph)?.value.clone();
+    check_switchover(&entry, &value.destination)?;
+    // The replica that takes over trusts its own copy only; the others, and
+    // the source, join again, as after a promotion.
+    if let Some(set) = &mut entry.replica_set {
+        set.replicas.remove(&value.destination);
+        set.replicas.insert(value.source.clone());
+        set.in_sync = BTreeSet::from([value.destination.clone()]);
+    }
     entry.owner = value.destination.clone();
     value.state = MigrationState::Committed { position };
     Ok(Plan::apply(

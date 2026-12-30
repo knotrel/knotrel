@@ -348,6 +348,17 @@ Added on 2026-12-30 with step 6, the manual promotion:
   and such a replica stops too.
 - **Set-aside records** are in the log and the metrics, not yet in
   `GET /v1/cluster/copies`, which ADR 0038 decision 7 asks for.
+- **A planned switchover** (ADR 0042 decision 4) is a move whose destination is
+  a member of the in-sync set. The destination opens the graph from its replica
+  before the commit, not after it: whatever can fail does so while the leader
+  can still resume. The write stop therefore includes reading the graph, which
+  the cutover bound limits, and a large graph needs a higher bound. Taking over
+  the state that the replica has in memory would avoid that.
+- **After a switchover** the new leader is alone in the in-sync set, as after a
+  promotion, and the others join again. The set of replicas cannot change during
+  one.
+- **A move to a node without a replica** is refused. ADR 0041 adds the replica
+  first; this is not implemented.
 
 ## Alternatives considered
 

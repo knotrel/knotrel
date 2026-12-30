@@ -134,6 +134,14 @@ fn recorded_epoch(copy: &Path) -> Option<Epoch> {
     text.parse().ok().map(Epoch::new)
 }
 
+/// Forgets that the replica in `copy` was about to take its graph over at the
+/// end of the leader's epoch `epoch`: the move was aborted.
+pub(super) fn forget_epoch_of(copy: &Path, epoch: Epoch) {
+    if recorded_epoch(copy) == Some(epoch) {
+        forget_epoch(copy);
+    }
+}
+
 pub(super) fn forget_epoch(copy: &Path) {
     let removed = std::fs::remove_file(epoch_file(copy));
     if let Err(error) = removed

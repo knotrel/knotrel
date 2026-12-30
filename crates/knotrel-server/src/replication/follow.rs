@@ -34,6 +34,7 @@ use super::promote::{self, Promoted, Refused, Request, Resumed};
 use super::replica::Answer;
 use super::returned;
 use super::serve::{COPY_ROUTE, FETCH_ROUTE, Leading, WAIT};
+use super::switchover::{self, Decided};
 use super::wire::{CopyBody, FetchBody, Head, path};
 use crate::ServerConfig;
 use crate::cluster::{ClusterNode, WeakClusterNode, audit};
@@ -61,6 +62,11 @@ const PAUSES: (Duration, Duration) = (Duration::from_millis(100), Duration::from
 /// How often the tasks notice that the node is gone, and the pause before the
 /// catalog is watched again after a failure.
 const CHECK_EVERY: Duration = Duration::from_secs(1);
+
+/// After a switchover: how often this node tries to claim the graph, which the
+/// old leader releases right after the commit, and how many times before the
+/// usual pauses.
+const CLAIM_EVERY: (Duration, usize) = (Duration::from_millis(50), 100);
 
 /// What a graph's task is told.
 #[derive(Debug, Clone)]
@@ -342,12 +348,18 @@ impl Task {
                 self.promote(request).await;
                 continue;
             }
+            if let Some(end) = self.end()
+                && let Some(request) = self.context.leading.switchovers.take(&self.graph, end)
+            {
+                self.switch_over(&entry, request).await;
+                continue;
+            }
             match self.step(&entry).await {
                 Ok(()) => pause = PAUSES.0,
                 Err(Failure::Retry(reason)) => {
                     // An answer may still be on its way.
                     self.channel = None;
-                    if self.context.leading.promotions.is_asked(&self.graph) {
+                    if self.is_interrupted() {
                         continue;
                     }
                     tracing::warn!(
@@ -374,9 +386,21 @@ impl Task {
         }
     }
 
+    /// Where the copy ends, if it is open.
+    fn end(&self) -> Option<CommitPosition> {
+        self.follower.as_ref().map(|follower| follower.copy().end())
+    }
+
+    /// Whether this node is asked to lead the graph.
+    fn is_interrupted(&self) -> bool {
+        let leading = &self.context.leading;
+        let due = |end| leading.switchovers.is_due(&self.graph, end);
+        leading.promotions.is_asked(&self.graph) || self.end().is_some_and(due)
+    }
+
     /// Waits for `pause`, or until the graph's entry changes.
     async fn pause(&mut self, pause: Duration) {
-        let asked = self.context.leading.promotions.asked(&self.graph);
+        let asked = asked(&self.context.leading, &self.graph, self.end());
         tokio::select! {
             _ = tokio::time::timeout(pause, self.told.changed()) => {}
             () = asked => {}
@@ -494,6 +518,102 @@ impl Task {
         Ok(Promoted { epoch, position })
     }
 
+    /// Takes the graph over from its leader, which has stopped its writes: the
+    /// copy has them all. The graph is opened before `request` commits the
+    /// move, and served after.
+    async fn switch_over(&mut self, entry: &Arc<CatalogEntry>, request: switchover::Request) {
+        let (Some(service), Some(follower)) =
+            (self.context.service.upgrade(), self.follower.take())
+        else {
+            return;
+        };
+        if entry.epoch != request.epoch {
+            self.follower = Some(follower);
+            let _ = request
+                .ready
+                .send(Err("the graph has another leader".into()));
+            return;
+        }
+        let (config, copy) = (self.context.config.clone(), self.dir());
+        let prepared = {
+            let (service, entry, copy) = (service.clone(), Arc::clone(entry), copy.clone());
+            let config = config.clone();
+            blocking(move || {
+                // Its files can be opened again only once they are closed.
+                drop(follower);
+                let prepared = promote::prepare(&service, &config, &entry, &copy)?;
+                // The catalog names this node at the leader's epoch until it
+                // claims the next one.
+                promote::record_epoch(&copy, entry.epoch).map_err(|error| error.to_string())?;
+                Ok::<_, String>(prepared)
+            })
+        };
+        let prepared = match prepared.await.and_then(|prepared| prepared) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                let _ = request.ready.send(Err(reason));
+                return;
+            }
+        };
+        let decided = match request.ready.send(Ok(())) {
+            Ok(()) => request.decided.await.unwrap_or(Decided::Unknown),
+            // Given up before it could commit.
+            Err(_) => Decided::Aborted,
+        };
+        if decided != Decided::Committed {
+            let _ = blocking(move || {
+                drop(prepared);
+                // Without an answer the record stays: if the catalog names
+                // this node, it finishes from the copy.
+                if decided == Decided::Aborted {
+                    promote::forget_epoch(&copy);
+                }
+            })
+            .await;
+            return;
+        }
+        let Some(cluster) = service.cluster() else {
+            return;
+        };
+        let (graph, stamp) = (self.graph.clone(), cluster.stamp(entry.epoch));
+        let installed = service.clone();
+        let published =
+            blocking(move || prepared.publish(&installed, &config, &graph, stamp)).await;
+        if let Err(reason) = published.and_then(|published| published) {
+            // Tried again from the copy once the catalog's change is read.
+            tracing::error!(
+                graph_id = self.graph.as_str(),
+                reason,
+                "a graph handed to this node waits"
+            );
+            return self.handed_over(entry.epoch).await;
+        }
+        self.to_claim = true;
+        let tenant = crate::cluster::runtime_tenant(&entry.tenant);
+        for _ in 0..CLAIM_EVERY.1 {
+            // Every write that the old leader acknowledged is before it.
+            let known = Some(request.position);
+            match cluster.claim_promoted(&tenant, &self.graph, known).await {
+                Ok(()) => {
+                    self.to_claim = false;
+                    break;
+                }
+                Err(error) => {
+                    tracing::debug!(graph_id = self.graph.as_str(), %error, "not claimed yet");
+                    tokio::time::sleep(CLAIM_EVERY.0).await;
+                }
+            }
+        }
+        self.handed_over(entry.epoch).await;
+    }
+
+    /// Waits until the catalog's change is read: the entry of the old leader at
+    /// `epoch` must not be followed again.
+    async fn handed_over(&mut self, epoch: Epoch) {
+        let before = |told: &Told| matches!(told, Told::Follow(entry) if entry.epoch <= epoch);
+        let _ = self.told.wait_for(|told| !before(told)).await;
+    }
+
     /// Ends a promotion of this node that the catalog has: the graph is a
     /// graph of this node, and its copy is no longer needed.
     async fn finish_promotion(&mut self, entry: &Arc<CatalogEntry>) -> Result<(), String> {
@@ -526,7 +646,7 @@ impl Task {
         };
         if self.to_claim {
             let tenant = crate::cluster::runtime_tenant(&entry.tenant);
-            let claimed = cluster.claim_promoted(&tenant, &self.graph).await;
+            let claimed = cluster.claim_promoted(&tenant, &self.graph, None).await;
             claimed.map_err(|error| error.to_string())?;
             self.to_claim = false;
         }
@@ -667,7 +787,7 @@ impl Task {
             let peer = client.peer(leader, &registration.value.internal_url);
             client.open(&peer.map_err(retry)?).await.map_err(retry)
         });
-        let opened = unless_asked(&self.context.leading, &self.graph, opened).await?;
+        let opened = unless_asked(&self.context.leading, &self.graph, self.end(), opened).await?;
         let channel = opened.map_err(|_| retry("no connection in time"))??;
         self.channel = Some((leader.clone(), channel));
         Ok(())
@@ -681,7 +801,7 @@ impl Task {
         limit: usize,
         timeout: Duration,
     ) -> Result<Bytes, Failure> {
-        let leading = Arc::clone(&self.context.leading);
+        let (leading, end) = (Arc::clone(&self.context.leading), self.end());
         let (_, channel) = self
             .channel
             .as_mut()
@@ -690,7 +810,7 @@ impl Task {
         let headers = [("content-type", "application/json")];
         let answer = channel.send("POST", &path, &headers, body, limit);
         let answer = tokio::time::timeout(timeout, answer);
-        let answer = unless_asked(&leading, &self.graph, answer).await?;
+        let answer = unless_asked(&leading, &self.graph, end, answer).await?;
         let (status, body) = answer
             .map_err(|_| retry("no answer in time"))?
             .map_err(retry)?;
@@ -879,17 +999,39 @@ fn json(body: &impl serde::Serialize) -> Bytes {
     Bytes::from(text)
 }
 
-/// Waits for `work`, or gives it up once a promotion of `graph` is asked for:
-/// the old leader may never answer.
+/// Waits until this node is to lead `graph`: by a promotion, or by a
+/// switchover once its copy, which ends at `end`, has everything.
+async fn asked(leading: &Leading, graph: &GraphId, end: Option<CommitPosition>) {
+    let due = async {
+        match end {
+            Some(end) => leading.switchovers.due(graph, end).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = leading.promotions.asked(graph) => {}
+        () = due => {}
+    }
+}
+
+/// Waits for `work`, or gives it up once this node is [`asked`] to lead
+/// `graph`: the old leader may never answer.
 async fn unless_asked<T>(
     leading: &Leading,
     graph: &GraphId,
+    end: Option<CommitPosition>,
     work: impl Future<Output = T>,
 ) -> Result<T, Failure> {
     tokio::select! {
         done = work => Ok(done),
-        () = leading.promotions.asked(graph) => Err(retry("a promotion is asked for")),
+        () = asked(leading, graph, end) => Err(retry("this node is asked to lead the graph")),
     }
+}
+
+/// Forgets, after a restart, that the replica of `graph` below `root` was about
+/// to take it over from the leader at `epoch`: that move was aborted.
+pub(crate) fn forget_switchover(root: &Path, graph: &str, epoch: Epoch) {
+    promote::forget_epoch_of(&root.join(REPLICAS_DIR).join(graph), epoch);
 }
 
 /// Runs `work`, which reads and writes files, off the async threads.

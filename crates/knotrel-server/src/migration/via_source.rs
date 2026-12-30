@@ -274,6 +274,7 @@ pub(crate) fn conflict_name(conflict: &Conflict) -> (&'static str, Option<String
         Conflict::MoveRequestNotFound => ("move_request_not_found", None),
         Conflict::NodeDraining => ("node_draining", None),
         Conflict::GraphReplicated => ("graph_replicated", None),
+        Conflict::NotInSync => ("not_in_sync", None),
         Conflict::EpochExhausted => ("epoch_exhausted", None),
         // Re-read and decide again.
         Conflict::RevisionMismatch { .. } | Conflict::MigrationState { .. } => {
@@ -310,6 +311,7 @@ fn conflict_from(name: &str, detail: Option<&str>) -> Conflict {
         "move_request_not_found" => Conflict::MoveRequestNotFound,
         "node_draining" => Conflict::NodeDraining,
         "graph_replicated" => Conflict::GraphReplicated,
+        "not_in_sync" => Conflict::NotInSync,
         "epoch_exhausted" => Conflict::EpochExhausted,
         "revision_mismatch" => Conflict::RevisionMismatch { current: None },
         _ => Conflict::TransferRefused,

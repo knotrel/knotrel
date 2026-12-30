@@ -20,7 +20,7 @@
 //! capacity each round, so its graph count shows the drain's progress. The
 //! marker stays once the node is empty, until an operator removes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use knotrel_cluster::{
@@ -142,7 +142,8 @@ async fn empty(cluster: &ClusterNode, drain: &Drain, graph: GraphId, targets: &m
         return;
     }
     if movable(&entry.value) {
-        return request(cluster, graph, &entry.value.tenant, targets).await;
+        let in_sync = entry.value.replica_set.map(|set| set.in_sync);
+        return request(cluster, graph, &entry.value.tenant, in_sync, targets).await;
     }
     if drain.force {
         tracing::info!(graph_id = graph.as_str(), "a forced drain deletes a graph");
@@ -154,8 +155,15 @@ async fn empty(cluster: &ClusterNode, drain: &Drain, graph: GraphId, targets: &m
 /// Requests the move of `graph` of `tenant` to the node with the most room
 /// for the tenant, its tenant quota counted (under tenant anti-affinity,
 /// the node with room holding the fewest of the tenant's graphs first),
-/// trying another when the chosen one turns out full or changed.
-async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targets: &mut Targets) {
+/// trying another when the chosen one turns out full or changed. A replicated
+/// graph goes only to one of the nodes in `in_sync` (ADR 0041 decision 9).
+async fn request(
+    cluster: &ClusterNode,
+    graph: GraphId,
+    tenant: &TenantId,
+    in_sync: Option<BTreeSet<ClusterNodeId>>,
+    targets: &mut Targets,
+) {
     let count = |placed| cluster.telemetry().placement(Placing::Drain, placed);
     if !targets.tenants.contains_key(tenant) {
         let counted = cluster.tenant_graphs(tenant).await;
@@ -187,6 +195,19 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
             targets.nodes = Some(nodes);
         }
         let nodes = targets.nodes.as_deref().unwrap_or_default();
+        let replicas: Vec<_> = in_sync
+            .iter()
+            .flat_map(|in_sync| {
+                let replica =
+                    |node: &&Versioned<NodeRegistration>| in_sync.contains(&node.value.node);
+                nodes.iter().filter(replica).cloned()
+            })
+            .collect();
+        let nodes = if in_sync.is_some() {
+            &replicas[..]
+        } else {
+            nodes
+        };
         // This node, being drained, has no room.
         let here = Capacity::new(1, 1, None);
         let this = cluster.node_id();
@@ -208,7 +229,7 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
             Choice::Here => return,
             Choice::NoRoom { tenant_quota } => {
                 let id = graph.as_str();
-                tracing::warn!(graph_id = id, "no node has room for a drained graph");
+                tracing::warn!(graph_id = id, "no node can take a drained graph");
                 return count(Placed::no_room(tenant_quota));
             }
         };

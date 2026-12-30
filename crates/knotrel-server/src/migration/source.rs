@@ -544,17 +544,22 @@ impl Cutover {
                     return;
                 };
                 match claimed_since(&alive, &graph, epoch).await {
-                    Some(true) => {
+                    Some(claimed @ (Claimed::ByOwner | Claimed::ByLeader)) => {
                         if let Some(cluster) = alive.cluster() {
                             let cleared = clear_ended(cluster, &graph).await;
                             warn_failed(graph.as_str(), "clearing the migration record", cleared);
+                        }
+                        // This node replicates the graph now, and its replica
+                        // starts from this copy.
+                        if claimed == Claimed::ByLeader {
+                            return;
                         }
                         return crate::graphs::remove_handed_over(&alive, tenant, local).await;
                     }
                     // Gone from the catalog: the copy stays quarantined,
                     // and nothing is left to wait for.
                     None => return,
-                    Some(false) => {}
+                    Some(Claimed::NotYet) => {}
                 }
                 drop(alive);
                 tokio::time::sleep(pause).await;
@@ -679,21 +684,40 @@ impl Cutover {
     }
 }
 
-/// Whether graph `graph`, handed over at epoch `epoch`, was claimed since
-/// at a newer epoch, which the new owner does only once it installed its
-/// copy: `Some(false)` while not, or while the catalog cannot be read, and
+/// Who has a graph that this node handed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Claimed {
+    /// Its new owner has not claimed it, or the catalog cannot be read.
+    NotYet,
+    ByOwner,
+    /// Its new owner leads it, with a replica on this node.
+    ByLeader,
+}
+
+/// Whether graph `graph`, handed over at epoch `epoch`, was claimed since at a
+/// newer epoch, which the new owner does only once it installed its copy, and
 /// `None` once the entry is gone. A missing entry never deletes anything
-/// (ADR 0026 decision 5): the copy then stays quarantined until the
-/// operator removes it.
+/// (ADR 0026 decision 5): the copy then stays quarantined until the operator
+/// removes it.
 async fn claimed_since(
     service: &Service,
     graph: &knotrel_cluster::GraphId,
     epoch: Epoch,
-) -> Option<bool> {
+) -> Option<Claimed> {
     let cluster = service.cluster().expect("a source runs in cluster mode");
-    let entry = cluster.entry(graph.clone()).await;
-    entry.map_or(Some(false), |entry| {
-        entry.map(|entry| entry.value.epoch > epoch)
+    let Ok(entry) = cluster.entry(graph.clone()).await else {
+        return Some(Claimed::NotYet);
+    };
+    let entry = entry?.value;
+    if entry.epoch <= epoch {
+        return Some(Claimed::NotYet);
+    }
+    let set = entry.replica_set.as_ref();
+    let replica = set.is_some_and(|set| set.replicas.contains(cluster.node_id()));
+    Some(if replica {
+        Claimed::ByLeader
+    } else {
+        Claimed::ByOwner
     })
 }
 

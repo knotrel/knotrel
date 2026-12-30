@@ -3627,8 +3627,9 @@ it. `revision` and the `ETag` do not change with it.
   The replicas of `bounded` graphs are the first to leave memory. A node without
   memory for a replica never slows the owner down.
 - **Import and replace** of a replicated graph answer 409 `graph_replicated`.
-  Load the graph first, and replicate it afterwards. A planned move is refused
-  too.
+  Load the graph first, and replicate it afterwards.
+- **Moves.** The graph [moves](#moving-a-replicated-graph) only to one of its
+  replicas.
 
 Nothing changes when the request is refused:
 
@@ -3644,6 +3645,25 @@ Nothing changes when the request is refused:
 
 503 `unavailable` means that the outcome may not be known: read the graph, then
 repeat the request if needed.
+
+#### Moving a replicated graph
+
+To change the owner of a replicated graph while it runs, for example before
+maintenance, [request a move](#cluster-administration-cluster-mode-experimental)
+to a node whose replica is in sync. Any other destination is refused with 409
+`move_refused`. A [drained](#cluster-administration-cluster-mode-experimental)
+node requests these moves on its own.
+
+- **Nothing is copied,** and no acknowledged write is lost, at either `ack`
+  level.
+- **Writes** get 503 `graph_moving` while the replica receives the last ones and
+  reads the graph from its disk. The old owner answers reads meanwhile. If this
+  takes longer than `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS` (5 s by default), the
+  move fails and the old owner takes writes again: for a large graph, raise the
+  setting on every node.
+- **Afterwards** the old owner is a replica. At `ack` `in_sync`, writes wait
+  until `min_in_sync` copies are in sync with the new owner, usually within a
+  second.
 
 #### Making a replica the owner
 

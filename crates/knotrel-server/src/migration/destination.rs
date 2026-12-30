@@ -76,6 +76,7 @@ use super::source::warn_failed;
 use super::transfer::{CopyDriver, CopyError, PeerError, TransferPeer, copy_dir, intent_file};
 use super::via_source::ViaSource;
 use crate::graphs::Graphs;
+use crate::replication::switchover::Decided;
 use crate::service::{GraphState, Service};
 
 /// How many times a copy starts over after a gap before the move aborts.
@@ -170,6 +171,9 @@ struct Move<'a> {
     record: crate::cluster::CatalogRecord,
     /// How the graph moves.
     kind: Kind,
+    /// Whether this node takes the graph over with its replica
+    /// ([`crate::replication::switchover`]).
+    replicated: bool,
     /// The data directory's root: copies live under it.
     root: &'a Path,
     /// How many reads a cutover or a commit waits for: [`SETTLE_ROUNDS`].
@@ -230,9 +234,13 @@ pub(crate) async fn migrate(
         return Err(refused("this node keeps an earlier copy of the graph"));
     }
     // Held until the installation, across its attempts, or given up when
-    // the move ends without the commit.
-    this.reserve()
-        .map_err(|error| MoveError::Refused(format!("this node cannot take the graph: {error}")))?;
+    // the move ends without the commit. A replica opens the graph before the
+    // commit instead.
+    if !this.replicated {
+        this.reserve().map_err(|error| {
+            MoveError::Refused(format!("this node cannot take the graph: {error}"))
+        })?;
+    }
     if let Err(error) = this.record_intent() {
         cluster.release_move_slot(&this.id);
         return Err(MoveError::Refused(format!(
@@ -414,6 +422,9 @@ pub(super) async fn recover_held(
             _,
         ) => {
             cluster.release_move_slot(&id);
+            if mv.status() == DestinationStatus::Aborted {
+                crate::replication::follow::forget_switchover(root, id.as_str(), mv.epoch());
+            }
             let cleared = mv.clear(plane.as_ref()).await;
             warn_failed(id.as_str(), "clearing the migration record", cleared);
             Settled::discarded(discard(root, id.as_str()).await)
@@ -483,6 +494,7 @@ impl<'a> Move<'a> {
             cluster,
             id,
             tenant: crate::cluster::runtime_tenant(&entry.tenant),
+            replicated: entry.replica_set.is_some(),
             record,
             kind,
             root: data_dir.catalog().layout().root(),
@@ -529,15 +541,30 @@ impl Move<'_> {
     /// Step 5: installs the copy (unless a restarted destination installed
     /// it before), claims e + 1, clears the record and forgets the move.
     async fn take_over(&self, mv: &mut DestinationMove) -> Result<Epoch, MoveError> {
-        if !self.installed() {
+        if self.replicated {
+            self.led().await?;
+        } else if !self.installed() {
             self.install().await?;
         }
+        // A replica's task has claimed the graph already.
         let epoch = self.claim(mv).await?;
         // The record is ended; a later move replaces it if this fails.
         let cleared = mv.clear(self.plane()).await;
         warn_failed(self.id.as_str(), "clearing the migration record", cleared);
         self.forget_intent();
         Ok(epoch)
+    }
+
+    /// Waits until this node holds the claim of the graph, which the task of
+    /// its replica takes.
+    async fn led(&self) -> Result<(), MoveError> {
+        for _ in 0..CLAIM_ROUNDS {
+            if self.cluster.serves(&self.id) {
+                return Ok(());
+            }
+            tokio::time::sleep(SETTLE_EVERY).await;
+        }
+        Err(MoveError::Unsettled)
     }
 
     /// The plane the move's steps go to.
@@ -562,6 +589,9 @@ impl Move<'_> {
         let client = self.cluster.internal_client();
         let peer = HttpPeer::new(client, source, internal_url, request).map_err(CopyError::Peer)?;
         let peer = Arc::new(peer);
+        if self.replicated {
+            return self.switch_over(mv, &peer).await;
+        }
         if self.kind == Kind::Image {
             return self.copy_image(mv, peer).await;
         }
@@ -573,6 +603,45 @@ impl Move<'_> {
         drop(copy);
         self.commit(mv, position).await?;
         Ok(CommitPosition::new(position.0))
+    }
+
+    /// Steps 3 and 4 for a replicated graph, whose copy this node has: cuts
+    /// over, waits until its replica has everything and is open, and commits.
+    /// Returns P. The replica's task then claims the graph.
+    async fn switch_over(
+        &self,
+        mv: &mut DestinationMove,
+        peer: &HttpPeer,
+    ) -> Result<CommitPosition, MoveError> {
+        let cutover = self.cut_over(mv, peer).await?;
+        let position = CommitPosition::new(cutover.0);
+        let graph = crate::cluster::cluster_graph(&self.id);
+        let switchovers = &self.cluster.leading().switchovers;
+        let asked = switchovers.ask(&graph, mv.epoch(), position);
+        // The source resumes its writes once the bound has passed.
+        let ready = tokio::time::timeout(self.cluster.cutover(), asked.ready).await;
+        match ready {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(reason))) => {
+                return Err(MoveError::Refused(format!(
+                    "this node's replica cannot take the graph: {reason}"
+                )));
+            }
+            Ok(Err(_)) => return Err(MoveError::Refused("the replica stopped".into())),
+            Err(_) => {
+                return Err(MoveError::Refused(
+                    "this node's replica was not ready within KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS"
+                        .into(),
+                ));
+            }
+        }
+        let committed = self.commit(mv, cutover).await;
+        let _ = asked.decided.send(match &committed {
+            Ok(()) => Decided::Committed,
+            Err(MoveError::Ended) => Decided::Aborted,
+            Err(_) => Decided::Unknown,
+        });
+        committed.map(|()| position)
     }
 
     /// Steps 2 to 4 for a `source_managed` graph: cuts over, receives the
