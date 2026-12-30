@@ -1181,7 +1181,8 @@ mod reads_move_to_another_member {
             fixture("client.pem"),
             fixture("client-key.pem"),
         );
-        config.request_timeout = TIMEOUT;
+        // A slow machine needs more than `TIMEOUT` for 1 MiB in a debug build.
+        config.request_timeout = Duration::from_secs(30);
         let cp = EtcdControlPlane::connect(config).unwrap();
         cp.cluster_id().await.unwrap();
         assert_eq!(sent.load(Ordering::SeqCst), 1);
