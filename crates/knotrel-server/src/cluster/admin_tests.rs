@@ -708,6 +708,7 @@ async fn the_routes_need_the_cluster_admin_role() {
         }
     }
     let adopt = format!("/v1/cluster/graphs/{G1}/adopt");
+    let promote = format!("/v1/cluster/graphs/{G1}/promote");
     let copy = format!("/v1/cluster/copies/{G1}");
     let release = format!("/v1/cluster/copies/{G1}/release");
     for (path, method, expected) in [
@@ -718,6 +719,7 @@ async fn the_routes_need_the_cluster_admin_role() {
             StatusCode::NO_CONTENT,
         ),
         (adopt.as_str(), "POST", StatusCode::CONFLICT),
+        (promote.as_str(), "POST", StatusCode::UNPROCESSABLE_ENTITY),
         (copy.as_str(), "DELETE", StatusCode::NOT_FOUND),
         (release.as_str(), "POST", StatusCode::NOT_FOUND),
     ] {
@@ -758,6 +760,7 @@ async fn the_routes_are_unknown_without_cluster_mode() {
         format!("/v1/cluster/graphs/{G1}/move"),
         "/v1/cluster/nodes/n0/drain".to_owned(),
         format!("/v1/cluster/graphs/{G1}/adopt"),
+        format!("/v1/cluster/graphs/{G1}/promote"),
         format!("/v1/cluster/copies/{G1}"),
         format!("/v1/cluster/copies/{G1}/release"),
     ] {
