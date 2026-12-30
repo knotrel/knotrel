@@ -6,7 +6,7 @@ use knotrel_cluster::ControlPlane as _;
 use serde_json::json;
 
 use super::members_tests::Nodes;
-use super::network_tests::{IN_SYNC, names};
+use super::network_tests::IN_SYNC;
 use super::promote_tests::{ask, copy_of, promote, read, replicated, set_and_epoch, set_aside};
 use crate::migration::test_support::*;
 
@@ -61,7 +61,7 @@ async fn the_disk_of_a_lost_leader_is_adopted() {
     nodes.n1.restart_as("n3").await;
     let (status, body) = adopt(nodes.n1.node(), &nodes).await;
     assert_eq!(status, OK, "{body}");
-    eventually(async || set_and_epoch(&nodes).await.0.in_sync == names(&["n2", "n3"])).await;
+    nodes.members_are(&["n2", "n3"]).await;
     link(nodes.n1.node(), &nodes.id, 30).await;
     for source in [20, 30] {
         assert_eq!(
