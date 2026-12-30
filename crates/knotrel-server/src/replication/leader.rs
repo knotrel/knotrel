@@ -237,21 +237,22 @@ impl Leader {
     }
 
     /// Allows `node` to start the new copy `id`. From now on only this copy's
-    /// fetches count.
+    /// fetches count, also when it is refused: the node has no other copy, so
+    /// what an earlier one confirmed must not make it a member again.
     ///
     /// # Errors
     ///
     /// [`StillMember`] if a commit may count on the node's old copy
-    /// (ADR 0056 decision 4).
+    /// (ADR 0056 decision 4). Nothing commits until the node is removed.
     pub(super) fn start_copy(
         &mut self,
         node: &ClusterNodeId,
         id: CopyId,
     ) -> Result<(), StillMember> {
+        self.copies.insert(node.clone(), Copy { id, synced: None });
         if self.waited_for(node) {
             return Err(StillMember);
         }
-        self.copies.insert(node.clone(), Copy { id, synced: None });
         Ok(())
     }
 
@@ -472,6 +473,22 @@ mod tests {
         });
         assert_eq!(l.advance(), Some(p(5)));
         assert_eq!(l.start_copy(&n("c"), CopyId(9)), Ok(()));
+    }
+
+    #[test]
+    fn a_member_that_lost_its_copy_does_not_come_back_without_one() {
+        let mut l = leader(IN_SYNC, &["a", "b"], 4, 4);
+        fetch(&mut l, "b", 1, 4);
+        assert_eq!(l.start_copy(&n("b"), CopyId(2)), Err(StillMember));
+        l.synced(p(5));
+        // Late, from the copy that was lost.
+        assert_eq!(fetch(&mut l, "b", 1, 5), FetchDecision::NewCopy);
+        assert_eq!(l.advance(), None);
+        l.observe(set(2, &["a"]));
+        assert_eq!(l.add(&n("b")), Err(ChangeRefused::Behind));
+        assert_eq!(l.start_copy(&n("b"), CopyId(3)), Ok(()));
+        fetch(&mut l, "b", 3, 5);
+        assert!(l.add(&n("b")).is_ok());
     }
 
     #[test]

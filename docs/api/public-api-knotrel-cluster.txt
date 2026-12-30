@@ -1016,6 +1016,7 @@ pub fn knotrel_cluster::MemoryControlPlane::new() -> Self
 pub fn knotrel_cluster::MemoryControlPlane::set_auth_enabled(&self, enabled: bool)
 pub fn knotrel_cluster::MemoryControlPlane::set_rollback_record(&self, rollback: bool)
 pub fn knotrel_cluster::MemoryControlPlane::with_clock(clock: knotrel_cluster::ManualClock) -> Self
+pub fn knotrel_cluster::MemoryControlPlane::with_layout2() -> Self
 pub struct knotrel_cluster::MigrationObserver { /* private fields */ }
 impl core::fmt::Debug for knotrel_cluster::MigrationObserver
 impl core::marker::Freeze for knotrel_cluster::MigrationObserver

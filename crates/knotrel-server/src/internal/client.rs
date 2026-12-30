@@ -19,9 +19,10 @@
 //! registrations are read for every request, so a node whose registration
 //! is gone (a revoked lease) is refused at once.
 //!
-//! In both modes each request uses a connection of its own, closed after
-//! the answer, and the caller bounds the whole exchange with its own
-//! timeout.
+//! In both modes each request of [`InternalClient::send`] uses a connection
+//! of its own, closed after the answer. A replica sends its fetches over one
+//! [`Channel`], which it opens again when the certificates are reloaded (ADR
+//! 0038 decision 8). The caller bounds each exchange with its own timeout.
 //!
 //! [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
 //! [ADR 0033]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0033-node-identity-and-certificate-binding.md
@@ -30,7 +31,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::StatusCode;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -40,7 +41,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use super::identity::{self, Refusal};
-use super::tls::{InternalTls, server_name, url_host};
+use super::tls::{InternalTls, Material, server_name, url_host};
 use crate::cluster::telemetry::{ClusterTelemetry, TlsSide};
 
 /// The largest error answer read, whatever the caller's limit for a
@@ -221,11 +222,23 @@ impl InternalClient {
         headers: &[(&str, &str)],
         limit: usize,
     ) -> Result<(StatusCode, Bytes), TransportError> {
-        match &self.mode {
-            Mode::Plain => {
-                let tcp = self.connect(peer).await?;
-                exchange(tcp, peer, method, path, headers, limit).await
-            }
+        self.open(peer)
+            .await?
+            .send(method, path, headers, Bytes::new(), limit)
+            .await
+    }
+
+    /// Opens a connection to `peer`, for several requests. With mutual TLS
+    /// the peer's certificate is checked now, against the registrations read
+    /// now.
+    ///
+    /// # Errors
+    ///
+    /// The [`TransportError`] of a connection that failed, or a peer refused
+    /// by mutual TLS (a [`Refusal`]).
+    pub(crate) async fn open(&self, peer: &Peer) -> Result<Channel, TransportError> {
+        let (sender, material) = match &self.mode {
+            Mode::Plain => (handshake(self.connect(peer).await?).await?, None),
             Mode::Mutual { tls, plane } => {
                 let registrations = plane.nodes_with_creation().await.map_err(|error| {
                     format!(
@@ -237,7 +250,9 @@ impl InternalClient {
                 let name = server_name(&peer.host)
                     .ok_or_else(|| format!("{} is not a DNS name or IP address", peer.host))?;
                 let tcp = self.connect(peer).await?;
-                let connector = TlsConnector::from(Arc::clone(&tls.current().client));
+                let _ = tcp.set_nodelay(true);
+                let material = tls.current();
+                let connector = TlsConnector::from(Arc::clone(&material.client));
                 let stream = match connector.connect(name, tcp).await {
                     Ok(stream) => stream,
                     Err(error) => {
@@ -257,9 +272,15 @@ impl InternalClient {
                     tracing::warn!(node = %peer.node, reason = reason.label(), "the internal listener's certificate does not identify the node");
                     return Err(Box::new(reason));
                 }
-                exchange(stream, peer, method, path, headers, limit).await
+                let secured = Some((Arc::clone(tls), material));
+                (handshake(stream).await?, secured)
             }
-        }
+        };
+        Ok(Channel {
+            sender,
+            authority: peer.authority.clone(),
+            material,
+        })
     }
 
     /// Opens the TCP connection to `peer`.
@@ -303,41 +324,79 @@ pub(crate) fn classify(error: &std::io::Error, side: TlsSide) -> Refusal {
     }
 }
 
-/// One request on the open connection `io` to `peer`.
-async fn exchange<IO>(
-    io: IO,
-    peer: &Peer,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    limit: usize,
-) -> Result<(StatusCode, Bytes), TransportError>
+async fn handshake<IO>(io: IO) -> Result<http1::SendRequest<Full<Bytes>>, TransportError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, connection) = http1::handshake(TokioIo::new(io)).await?;
+    let (sender, connection) = http1::handshake(TokioIo::new(io)).await?;
     tokio::spawn(async move {
         // The connection ends with the sender or when the node closes it.
         let _ = connection.await;
     });
-    let mut request = hyper::Request::builder()
-        .method(method)
-        .uri(path)
-        .header(hyper::header::HOST, &peer.authority);
-    for (name, value) in headers {
-        request = request.header(*name, *value);
+    Ok(sender)
+}
+
+/// An open connection to another node's internal listener, for one request at
+/// a time. Drop it after an error, or if a request is given up.
+pub(crate) struct Channel {
+    sender: http1::SendRequest<Full<Bytes>>,
+    authority: String,
+    /// The TLS settings, and the certificates the connection was opened with.
+    material: Option<(Arc<InternalTls>, Arc<Material>)>,
+}
+
+impl std::fmt::Debug for Channel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Channel")
+            .field("authority", &self.authority)
+            .finish_non_exhaustive()
     }
-    let response = sender
-        .send_request(request.body(Empty::<Bytes>::new())?)
-        .await?;
-    let status = response.status();
-    let limit = if status.is_success() {
-        limit
-    } else {
-        MAX_ERROR_BODY
-    };
-    let body = Limited::new(response.into_body(), limit).collect().await?;
-    Ok((status, body.to_bytes()))
+}
+
+impl Channel {
+    /// Whether this node's certificates are still those the connection was
+    /// opened with: TLS never checks them again on an open connection.
+    pub(crate) fn is_current(&self) -> bool {
+        self.material
+            .as_ref()
+            .is_none_or(|(tls, material)| Arc::ptr_eq(&tls.current(), material))
+    }
+
+    /// Sends one request with `body`; the rest as [`InternalClient::send`].
+    ///
+    /// # Errors
+    ///
+    /// The [`TransportError`] of a broken connection, an invalid answer, or a
+    /// body over its limit.
+    pub(crate) async fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Bytes,
+        limit: usize,
+    ) -> Result<(StatusCode, Bytes), TransportError> {
+        self.sender.ready().await?;
+        let mut request = hyper::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(hyper::header::HOST, &self.authority);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = self
+            .sender
+            .send_request(request.body(Full::new(body))?)
+            .await?;
+        let status = response.status();
+        let limit = if status.is_success() {
+            limit
+        } else {
+            MAX_ERROR_BODY
+        };
+        let body = Limited::new(response.into_body(), limit).collect().await?;
+        Ok((status, body.to_bytes()))
+    }
 }
 
 #[cfg(test)]

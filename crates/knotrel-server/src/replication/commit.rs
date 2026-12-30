@@ -10,7 +10,8 @@ use knotrel_storage::wal::{CommitPosition, EpochHistory};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 
-use super::leader::{Change, ChangeRefused, Fetch, FetchDecision, InSyncSet, Leader};
+use super::CopyId;
+use super::leader::{Change, ChangeRefused, Fetch, FetchDecision, InSyncSet, Leader, StillMember};
 
 /// How often a waiting commit checks the claim and refuses the writes queued
 /// behind it. A confirmation wakes it at once.
@@ -58,6 +59,11 @@ impl Commits {
         }
     }
 
+    /// The epoch in which the node leads.
+    pub(super) fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
     /// Follows the positions a fetch can be answered with.
     pub(super) fn progress(&self) -> watch::Receiver<Progress> {
         self.progress.subscribe()
@@ -83,6 +89,15 @@ impl Commits {
     /// leader's log. The caller has checked the peer and its membership.
     pub(super) fn fetch(&self, epochs: &EpochHistory, fetch: &Fetch) -> FetchDecision {
         self.with(|leader| leader.fetch(epochs, fetch))
+    }
+
+    /// See [`Leader::start_copy`].
+    pub(super) fn start_copy(
+        &self,
+        node: &knotrel_cluster::ClusterNodeId,
+        id: CopyId,
+    ) -> Result<(), StillMember> {
+        self.with(|leader| leader.start_copy(node, id))
     }
 
     /// See [`Leader::add`].
@@ -188,7 +203,7 @@ impl Commits {
         let fetch = Fetch {
             node: knotrel_cluster::ClusterNodeId::new(node).unwrap(),
             epoch: self.epoch,
-            copy: super::CopyId(1),
+            copy: CopyId(1),
             end: CommitPosition::new(end),
             epochs: log.epochs(),
         };
@@ -204,8 +219,7 @@ impl Commits {
     /// Lets `node` start the copy `id`.
     pub(crate) fn start_copy_for_test(&self, node: &str, id: u128) {
         let node = knotrel_cluster::ClusterNodeId::new(node).unwrap();
-        self.with(|leader| leader.start_copy(&node, super::CopyId(id)))
-            .unwrap();
+        self.start_copy(&node, CopyId(id)).unwrap();
     }
 
     /// Notes that the leader's log is synced up to `end`.

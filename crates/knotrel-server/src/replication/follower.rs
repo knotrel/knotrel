@@ -4,11 +4,13 @@
 //! Everything here blocks on the disk or the processor: call it off the async
 //! threads. One task owns the value.
 
-use knotrel_cluster::Epoch;
+use knotrel_cluster::{ClusterNodeId, Epoch};
 use knotrel_runtime::{DurableLog, DurableOptions, DurableStores, GraphSync};
-use knotrel_storage::transfer::ReplicaCopy;
+use knotrel_storage::transfer::{ReplicaCopy, TransferError};
 use knotrel_storage::wal::{CommitPosition, LogRecord, LogStore, SetAside, WalError};
 
+use super::CopyId;
+use super::leader::Fetch;
 use super::replica::{Answer, FetchId, Replica, Step};
 use crate::graph::ServiceGraph;
 use crate::snapshot::GraphSettings;
@@ -26,6 +28,16 @@ pub(crate) enum Followed {
     StartAgain,
     /// The answer belongs to an earlier fetch.
     Ignored,
+}
+
+/// Why a [`Follower`] did not do what an answer asks. Its files are kept.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// The copy or its leader broke a rule: going on could lose committed
+    /// records, or show wrong ones.
+    Stop(String),
+    /// Damaged records, or a disk error: open the copy again from its files.
+    Retry(String),
 }
 
 /// A graph that follows its leader.
@@ -101,9 +113,18 @@ impl Follower {
         self.rules.learn_epoch(epoch);
     }
 
-    /// See [`Replica::start_fetch`].
-    pub(super) fn start_fetch(&mut self) -> FetchId {
-        self.rules.start_fetch()
+    /// Starts a fetch of the node `node`: what to send, with the commit
+    /// position known here. See [`Replica::start_fetch`].
+    pub(super) fn start_fetch(&mut self, node: &ClusterNodeId) -> (FetchId, Fetch, CommitPosition) {
+        let id = self.rules.start_fetch();
+        let fetch = Fetch {
+            node: node.clone(),
+            epoch: self.rules.epoch(),
+            copy: CopyId(self.copy.copy_id()),
+            end: self.copy.end(),
+            epochs: self.copy.log().epochs(),
+        };
+        (id, fetch, self.rules.commit())
     }
 
     /// Does what the answer to the fetch `id` asks. `records` is the chunk
@@ -111,18 +132,19 @@ impl Follower {
     ///
     /// # Errors
     ///
-    /// The reason the replica must stop. Its files are kept.
+    /// See [`Failure`].
     pub(super) fn receive(
         &mut self,
         id: FetchId,
         answer: Answer,
         records: &[u8],
-    ) -> Result<Followed, String> {
+    ) -> Result<Followed, Failure> {
+        let retry = |error: TransferError| Failure::Retry(error.to_string());
         let step = self.rules.accept(id, answer).map_err(|refused| {
-            format!(
+            Failure::Stop(format!(
                 "the leader goes back to position {}, before the committed position {}",
                 refused.to, refused.commit
-            )
+            ))
         })?;
         match step {
             Step::Ignore => Ok(Followed::Ignored),
@@ -132,12 +154,12 @@ impl Follower {
                 // Also after an error: the records before the damage count.
                 self.rules.synced(self.copy.end());
                 self.apply()?;
-                received.map_err(|error| error.to_string())?;
+                received.map_err(retry)?;
                 Ok(Followed::Records)
             }
             Step::SetAside(position) => {
                 let aside = self.copy.set_aside_after(position);
-                let aside = aside.map_err(|error| error.to_string())?;
+                let aside = aside.map_err(retry)?;
                 self.rules.set_aside(position);
                 // Never `None`: the leader answers so only if the logs differ.
                 Ok(aside.map_or(Followed::Records, Followed::SetAside))
@@ -147,7 +169,7 @@ impl Follower {
 
     /// Applies the records known to be committed, each checked against the
     /// outcome that the leader logged.
-    fn apply(&mut self) -> Result<(), String> {
+    fn apply(&mut self) -> Result<(), Failure> {
         let until = self.rules.applicable();
         let applied = self.applied();
         if applied >= until {
@@ -174,8 +196,8 @@ impl Follower {
             Ok(())
         });
         match (failure, read) {
-            (Some(failure), _) => Err(failure),
-            (None, Err(error)) if !done => Err(error.to_string()),
+            (Some(failure), _) => Err(Failure::Stop(failure)),
+            (None, Err(error)) if !done => Err(Failure::Retry(error.to_string())),
             _ => Ok(()),
         }
     }
@@ -223,16 +245,9 @@ impl Follower {
         commits: &super::commit::Commits,
         source: &knotrel_storage::transfer::TransferSource,
         epochs: &knotrel_storage::wal::EpochHistory,
-    ) -> Result<Followed, String> {
-        use super::leader::{Fetch, FetchDecision};
-        let id = self.start_fetch();
-        let fetch = Fetch {
-            node: knotrel_cluster::ClusterNodeId::new(node).unwrap(),
-            epoch: self.rules.epoch(),
-            copy: super::CopyId(self.copy.copy_id()),
-            end: self.copy.end(),
-            epochs: self.copy.log().epochs(),
-        };
+    ) -> Result<Followed, Failure> {
+        use super::leader::FetchDecision;
+        let (id, fetch, _) = self.start_fetch(&ClusterNodeId::new(node).unwrap());
         let mut records = Vec::new();
         let answer = match commits.fetch(epochs, &fetch) {
             FetchDecision::Records => {
@@ -244,7 +259,7 @@ impl Follower {
             }
             FetchDecision::Diverged(to) => Answer::Diverged(to),
             FetchDecision::NewCopy => Answer::NewCopy,
-            FetchDecision::Stale => return Err("stale".into()),
+            FetchDecision::Stale => return Err(Failure::Retry("stale".into())),
         };
         self.receive(id, answer, &records)
     }

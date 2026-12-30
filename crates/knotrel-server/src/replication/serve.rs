@@ -1,0 +1,420 @@
+//! The leader's routes for the replicas of the graphs this node leads
+//! ([ADR 0038] decisions 4 and 8, [ADR 0056]).
+//!
+//! Both work only with internal mutual TLS. Before anything about the graph
+//! is read, the client certificate must identify the node that the request
+//! names, that node must be one of the graph's replicas, and the request must
+//! be of the epoch in which this node holds the graph's claim.
+//!
+//! These checks read no etcd: a fetch confirms a commit, so its writer waits
+//! for them. The leader alone writes the graph's replicas, and it knows them.
+//! The registrations that a certificate is checked against are at most
+//! [`REGISTRATIONS_FOR`] old.
+//!
+//! [ADR 0038]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0038-per-graph-replication-protocol.md
+//! [ADR 0056]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0056-replicated-commits-and-the-turn.md
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Extension, Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use knotrel_cluster::{ClusterNodeId, ControlPlaneError, GraphId};
+use knotrel_runtime::GraphHandle;
+use knotrel_storage::checkpoint::CheckpointStore;
+use knotrel_storage::transfer::{TransferError, TransferSource, write_record_chunk};
+use knotrel_storage::wal::{CommitPosition, HoldId, LogStore};
+use parking_lot::Mutex;
+
+use super::commit::Commits;
+use super::leader::FetchDecision;
+use super::wire::{CopyBody, FetchBody, Head};
+use crate::cluster::ClusterNode;
+use crate::cluster::telemetry::TlsSide;
+use crate::internal::{PeerChain, identity};
+use crate::migration::transfer::CHUNK_BYTES;
+use crate::service::{GraphState, ScopedGraph, Service, Target};
+
+/// The route a replica fetches from, and confirms with.
+pub(super) const FETCH_ROUTE: &str = "/internal/v1/replicas/{graph_id}/fetch";
+/// The route a replica starts a copy from.
+pub(super) const COPY_ROUTE: &str = "/internal/v1/replicas/{graph_id}/copy";
+
+/// How long a fetch with nothing to send waits: well under the lag timeout
+/// (5 s), so an idle replica is still heard from.
+pub(super) const WAIT: Duration = Duration::from_secs(1);
+
+/// The largest request body: a fetch names one epoch per change of leader.
+const MAX_BODY: usize = 1 << 20;
+
+/// How old the registrations may be that a certificate is checked against.
+const REGISTRATIONS_FOR: Duration = Duration::from_secs(1);
+
+/// The replicated graphs that this node leads.
+#[derive(Debug, Default)]
+pub(crate) struct Leading {
+    graphs: Mutex<HashMap<GraphId, Arc<Led>>>,
+    /// The registrations last read, and when. The lock is held for the read,
+    /// so requests that come together share one.
+    registered: tokio::sync::Mutex<Option<(Instant, Arc<[identity::Registered]>)>>,
+    /// One copy is sent at a time: its checkpoint is in memory.
+    copying: tokio::sync::Mutex<()>,
+}
+
+impl Leading {
+    /// Serves the replicas of `graph` through `led` from now on.
+    pub(super) fn insert(&self, graph: GraphId, led: Arc<Led>) {
+        let replaced = self.graphs.lock().insert(graph, led);
+        if let Some(replaced) = replaced {
+            replaced.commits.end();
+        }
+    }
+
+    /// Stops leading `graph`: its replicas are refused, and no more of its
+    /// writes commit.
+    pub(super) fn remove(&self, graph: &GraphId) {
+        let removed = self.graphs.lock().remove(graph);
+        if let Some(removed) = removed {
+            removed.commits.end();
+        }
+    }
+
+    pub(super) fn get(&self, graph: &GraphId) -> Option<Arc<Led>> {
+        self.graphs.lock().get(graph).cloned()
+    }
+
+    /// The live registrations, read again if older than `at_most`.
+    async fn registered(
+        &self,
+        cluster: &ClusterNode,
+        at_most: Duration,
+    ) -> Result<Arc<[identity::Registered]>, ControlPlaneError> {
+        let mut known = self.registered.lock().await;
+        if let Some((read, registered)) = &*known
+            && read.elapsed() <= at_most
+        {
+            return Ok(Arc::clone(registered));
+        }
+        let read = Instant::now();
+        let registrations = cluster.plane().nodes_with_creation().await?;
+        let registered: Arc<[_]> = identity::registered(registrations).into();
+        *known = Some((read, Arc::clone(&registered)));
+        Ok(registered)
+    }
+}
+
+/// One graph that this node leads, with what its replicas need.
+///
+/// It keeps the graph's handle, so the graph stays in memory: unloading it
+/// would lose the gate that its writes commit through.
+pub(crate) struct Led {
+    commits: Arc<Commits>,
+    handle: GraphHandle<GraphState>,
+    log: Arc<dyn LogStore>,
+    checkpoints: Arc<dyn CheckpointStore + Send + Sync>,
+    replicas: Mutex<Replicas>,
+}
+
+/// The graph's replicas, and up to where each has the log. The log keeps the
+/// records after that position.
+#[derive(Debug, Default)]
+struct Replicas {
+    nodes: BTreeSet<ClusterNodeId>,
+    holds: BTreeMap<ClusterNodeId, (HoldId, CommitPosition)>,
+}
+
+impl std::fmt::Debug for Led {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Led")
+            .field("commits", &self.commits)
+            .field("replicas", &*self.replicas.lock())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Led {
+    /// The graph `handle` with its stores, whose writes commit through
+    /// `commits` already.
+    pub(super) fn new(
+        commits: Arc<Commits>,
+        handle: GraphHandle<GraphState>,
+        (log, checkpoints): (Arc<dyn LogStore>, Arc<dyn CheckpointStore + Send + Sync>),
+    ) -> Self {
+        Self {
+            commits,
+            handle,
+            log,
+            checkpoints,
+            replicas: Mutex::default(),
+        }
+    }
+
+    /// Takes in the graph's replicas, as this leader wrote them to etcd. The
+    /// log no longer waits for the others. Blocking: it may remove segments.
+    pub(super) fn set_replicas(&self, nodes: BTreeSet<ClusterNodeId>) {
+        let mut replicas = self.replicas.lock();
+        let gone = replicas
+            .holds
+            .extract_if(.., |node, _| !nodes.contains(node));
+        for (_, (hold, _)) in gone {
+            let _ = self.log.release_hold(hold);
+        }
+        replicas.nodes = nodes;
+    }
+
+    fn has_replica(&self, node: &ClusterNodeId) -> bool {
+        self.replicas.lock().nodes.contains(node)
+    }
+
+    /// Keeps the records after `position` for `node`, and no longer those
+    /// before. Does nothing for a node that is no replica now. Blocking.
+    fn hold(&self, node: &ClusterNodeId, position: CommitPosition) {
+        let mut replicas = self.replicas.lock();
+        let held = replicas.holds.get(node).copied();
+        if !replicas.nodes.contains(node) || held.is_some_and(|(_, at)| at == position) {
+            return;
+        }
+        // The new one first: nothing after `position` is ever unprotected.
+        // Without one, a replica that falls behind starts a new copy.
+        if let Ok(hold) = self.log.place_hold(position) {
+            replicas.holds.insert(node.clone(), (hold, position));
+            if let Some((hold, _)) = held {
+                let _ = self.log.release_hold(hold);
+            }
+        }
+    }
+
+    /// The newest checkpoint and the epoch at its position, as the body of
+    /// an answer. The records after it are kept for `node`. Blocking.
+    fn copy_for(&self, node: &ClusterNodeId) -> Result<Vec<u8>, TransferError> {
+        let graph_id = self.log.graph_id();
+        let checkpoints = Arc::clone(&self.checkpoints);
+        let mut source = TransferSource::open(graph_id, checkpoints, Arc::clone(&self.log))?;
+        let position = source.checkpoint().position;
+        self.hold(node, position);
+        let mut body = Head::Checkpoint {
+            position: position.get(),
+            epoch: self.log.epochs().epoch_at(position),
+        }
+        .line();
+        source.write_checkpoint(&mut body)?;
+        Ok(body)
+    }
+}
+
+impl Drop for Led {
+    fn drop(&mut self) {
+        for (hold, _) in self.replicas.get_mut().holds.values() {
+            let _ = self.log.release_hold(*hold);
+        }
+    }
+}
+
+/// The routes of this module, for the internal listener.
+pub(crate) fn internal_routes(service: Service) -> Router {
+    Router::new()
+        .route(FETCH_ROUTE, post(fetch))
+        .route(COPY_ROUTE, post(copy))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .with_state(service)
+}
+
+/// A refusal: its status, code and message.
+#[derive(Debug)]
+struct Refusal(StatusCode, &'static str, String);
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let error = serde_json::json!({"code": self.1, "message": self.2});
+        (self.0, axum::Json(serde_json::json!({"error": error}))).into_response()
+    }
+}
+
+fn invalid(what: &str) -> Refusal {
+    let message = format!("invalid {what}");
+    Refusal(StatusCode::BAD_REQUEST, "invalid_replica_request", message)
+}
+
+fn unavailable(reason: impl std::fmt::Display) -> Refusal {
+    let reason = reason.to_string();
+    Refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "replica_unavailable",
+        reason,
+    )
+}
+
+/// Whatever the reason, the replica reads the catalog again.
+fn not_leading() -> Refusal {
+    Refusal(
+        StatusCode::CONFLICT,
+        "not_leading",
+        "this node does not lead the graph in the request's epoch".into(),
+    )
+}
+
+/// The graph that a request of `node` in `epoch` may read.
+async fn admitted(
+    service: &Service,
+    peer: Option<&PeerChain>,
+    graph: &GraphId,
+    node: &str,
+    epoch: u64,
+) -> Result<(ClusterNodeId, Arc<Led>), Refusal> {
+    let refused = |message| Refusal(StatusCode::FORBIDDEN, "replica_refused", message);
+    let cluster = service.cluster();
+    let secured = cluster.and_then(|cluster| Some((cluster, cluster.internal_tls()?)));
+    let Some((cluster, tls)) = secured else {
+        return Err(refused("replication needs internal mutual TLS".into()));
+    };
+    let node = ClusterNodeId::new(node).map_err(|_| invalid("node"))?;
+    let chain = peer.map_or(&[][..], |peer| &peer.0[..]);
+    let leading = cluster.leading();
+    let mut verified = Ok(());
+    // A node that has just registered is not in the registrations read last.
+    for at_most in [REGISTRATIONS_FOR, Duration::ZERO] {
+        let registered = leading.registered(cluster, at_most).await;
+        let registered = registered.map_err(unavailable)?;
+        verified = identity::verify_client(&tls.current(), chain, &node, &registered);
+        if verified.is_ok() {
+            break;
+        }
+    }
+    let refuse = |message: String| {
+        crate::cluster::audit::Event::new(
+            crate::cluster::audit::Kind::InternalPeerRefused,
+            cluster,
+        )
+        .graph(graph)
+        .refused(&message);
+        refused(message)
+    };
+    if let Err(reason) = verified {
+        tls.telemetry()
+            .internal_tls_refusal(TlsSide::Listener, reason);
+        return Err(refuse(format!(
+            "the client certificate does not identify node {node}: {reason}"
+        )));
+    }
+    let led = leading.get(graph).ok_or_else(not_leading)?;
+    if !led.has_replica(&node) {
+        return Err(refuse(format!("node {node} is not a replica of the graph")));
+    }
+    if !leads(cluster, &led) || led.commits.epoch().get() != epoch {
+        return Err(not_leading());
+    }
+    Ok((node, led))
+}
+
+/// Whether this node holds the claim that `led` commits under, and its lease
+/// is valid now.
+fn leads(cluster: &ClusterNode, led: &Led) -> bool {
+    cluster.serving_epoch(led.handle.id()) == Some(led.commits.epoch())
+}
+
+/// Runs `work`, which reads files, off the async threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Refusal> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.map_err(|_| unavailable("the task stopped unexpectedly"))
+}
+
+fn octets(body: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, "application/octet-stream")], body).into_response()
+}
+
+/// `POST /internal/v1/replicas/{graph_id}/fetch`: confirms what the replica
+/// has synced, then answers with the records after it and the commit
+/// position, as soon as there is news of either or after [`WAIT`].
+async fn fetch(
+    State(service): State<Service>,
+    peer: Option<Extension<PeerChain>>,
+    Path(graph_id): Path<String>,
+    body: Bytes,
+) -> Result<Response, Refusal> {
+    let graph = GraphId::new(&graph_id).map_err(|_| invalid("graph identifier"))?;
+    let body: FetchBody = serde_json::from_slice(&body).map_err(|_| invalid("fetch"))?;
+    let peer = peer.as_deref();
+    let (node, led) = admitted(&service, peer, &graph, &body.node, body.epoch).await?;
+    let fetch = body.fetch().ok_or_else(|| invalid("fetch"))?;
+    match led.commits.fetch(&led.log.epochs(), &fetch) {
+        FetchDecision::Records => {}
+        FetchDecision::Diverged(to) => {
+            return Ok(octets(Head::Diverged { to: to.get() }.line()));
+        }
+        FetchDecision::NewCopy => return Ok(octets(Head::NewCopy.line())),
+        FetchDecision::Stale => return Err(not_leading()),
+    }
+    let known = CommitPosition::new(body.commit);
+    let mut progress = led.commits.progress();
+    let news = progress.wait_for(|now| now.synced > fetch.end || now.commit > Some(known));
+    // Without news the answer still tells the replica that its leader leads.
+    let _ = tokio::time::timeout(WAIT, news).await;
+    let now = *led.commits.progress().borrow();
+    // After the wait: what a node without the claim says must not count.
+    let cluster = service.cluster().ok_or_else(not_leading)?;
+    if !leads(cluster, &led) {
+        return Err(not_leading());
+    }
+    let answer = blocking(move || {
+        led.hold(&node, fetch.end);
+        let commit = now.commit.map(CommitPosition::get);
+        let mut body = Head::Records { commit }.line();
+        // Only what the rules know to be synced: a replica that confirmed
+        // more would seem to have parted from this log.
+        let end = Some(now.synced.max(fetch.end));
+        match write_record_chunk(led.log.as_ref(), fetch.end, end, CHUNK_BYTES, &mut body) {
+            Ok(_) => Ok(body),
+            Err(TransferError::Gap { .. }) => Ok(Head::NewCopy.line()),
+            Err(error) => Err(unavailable(error)),
+        }
+    });
+    answer.await?.map(octets)
+}
+
+/// `POST /internal/v1/replicas/{graph_id}/copy`: lets the replica start the
+/// copy it names, and answers with the graph's newest checkpoint. From then
+/// on only that copy's fetches count.
+async fn copy(
+    State(service): State<Service>,
+    peer: Option<Extension<PeerChain>>,
+    Path(graph_id): Path<String>,
+    body: Bytes,
+) -> Result<Response, Refusal> {
+    let graph = GraphId::new(&graph_id).map_err(|_| invalid("graph identifier"))?;
+    let body: CopyBody = serde_json::from_slice(&body).map_err(|_| invalid("copy request"))?;
+    let peer = peer.as_deref();
+    let (node, led) = admitted(&service, peer, &graph, &body.node, body.epoch).await?;
+    let id = body.copy().ok_or_else(|| invalid("copy identifier"))?;
+    let cluster = service.cluster().ok_or_else(not_leading)?;
+    let _alone = cluster.leading().copying.lock().await;
+    led.commits.start_copy(&node, id).map_err(|_| {
+        Refusal(
+            StatusCode::CONFLICT,
+            "replica_in_sync",
+            format!("commits may count on the copy that node {node} had: remove it first"),
+        )
+    })?;
+    let read = |led: Arc<Led>, node: ClusterNodeId| blocking(move || led.copy_for(&node));
+    let copied = match read(Arc::clone(&led), node.clone()).await? {
+        Err(TransferError::NoCheckpoint) => {
+            let mode = crate::ServerMode::Standalone;
+            let target = Target::Graph(Arc::new(ScopedGraph::new(led.handle.clone(), mode)));
+            // If it fails, the second read says so.
+            let _ = service.checkpoint(&target).await;
+            read(Arc::clone(&led), node).await?
+        }
+        copied => copied,
+    };
+    let body = copied.map_err(unavailable)?;
+    if !leads(cluster, &led) {
+        return Err(not_leading());
+    }
+    Ok(octets(body))
+}

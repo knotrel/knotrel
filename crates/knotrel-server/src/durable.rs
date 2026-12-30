@@ -753,7 +753,7 @@ pub(crate) fn open_imported(
 }
 
 /// The commit path options of `config`.
-fn options(config: &ServerConfig) -> DurableOptions {
+pub(crate) fn options(config: &ServerConfig) -> DurableOptions {
     DurableOptions {
         checkpoint_bytes: config.wal_checkpoint_bytes(),
         ..DurableOptions::default()

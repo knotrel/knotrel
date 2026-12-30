@@ -587,6 +587,8 @@ struct Inner {
     held_moves: Mutex<HashMap<knotrel_runtime::GraphId, bool>>,
     /// The write gates of planned moves from this node.
     gates: Arc<crate::migration::source::Gates>,
+    /// The replicated graphs this node leads (ADR 0056).
+    leading: Arc<crate::replication::serve::Leading>,
     /// The data directory, whose catalog records the epochs and the
     /// quarantined copies, and whose graphs this node's capacity counts.
     persistence: Arc<crate::persistence::Persistence>,
@@ -762,6 +764,7 @@ impl ClusterNode {
                 move_slots: Mutex::default(),
                 held_moves: Mutex::default(),
                 gates: Arc::default(),
+                leading: Arc::default(),
                 persistence,
                 owners: Arc::default(),
                 auth: Mutex::default(),
@@ -1297,6 +1300,16 @@ impl ClusterNode {
         }
     }
 
+    /// The epoch of the claim under which this node may serve `graph` now.
+    pub(crate) fn serving_epoch(&self, graph: &knotrel_runtime::GraphId) -> Option<Epoch> {
+        match self.inner.state.ownership(graph) {
+            Ownership::Owned(lease) if self.inner.link.clock.now() < lease.deadline => {
+                Some(Epoch::new(lease.epoch))
+            }
+            _ => None,
+        }
+    }
+
     /// The cluster metrics of this node.
     pub(crate) fn telemetry(&self) -> &telemetry::ClusterTelemetry {
         &self.inner.link.telemetry
@@ -1353,6 +1366,11 @@ impl ClusterNode {
     /// The current instant on the lease clock.
     pub(crate) fn now(&self) -> Instant {
         self.inner.link.clock.now()
+    }
+
+    /// The replicated graphs this node leads (ADR 0056).
+    pub(crate) fn leading(&self) -> &Arc<crate::replication::serve::Leading> {
+        &self.inner.leading
     }
 
     /// The write gates of planned moves from this node (ADR 0028).

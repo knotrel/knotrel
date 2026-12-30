@@ -1369,6 +1369,7 @@ pub fn knotrel_storage::transfer::delete_migration_copy(dir: impl core::convert:
 pub fn knotrel_storage::transfer::delete_replica_copy(dir: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<bool, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::read_copy_mark(dir: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<core::option::Option<knotrel_storage::transfer::CopyMark>, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::verify_migration_copy(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: knotrel_storage::transfer::CopyOptions) -> core::result::Result<knotrel_storage::transfer::CopyReport, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::write_record_chunk<W: core::io::write::Write>(log: &dyn knotrel_storage::wal::LogStore, after: knotrel_storage::wal::CommitPosition, up_to: core::option::Option<knotrel_storage::wal::CommitPosition>, max_bytes: u64, writer: W) -> core::result::Result<knotrel_storage::transfer::RecordChunk, knotrel_storage::transfer::TransferError>
 pub mod knotrel_storage::upgrade
 pub struct knotrel_storage::upgrade::FormatChange
 impl core::clone::Clone for knotrel_storage::upgrade::FormatChange
@@ -1500,6 +1501,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::EpochHist
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::EpochHistory
 pub fn knotrel_storage::wal::EpochHistory::agrees_until(&self, end: knotrel_storage::wal::CommitPosition, other: &Self, other_end: knotrel_storage::wal::CommitPosition) -> core::option::Option<knotrel_storage::wal::CommitPosition>
 pub fn knotrel_storage::wal::EpochHistory::epoch_at(&self, position: knotrel_storage::wal::CommitPosition) -> u64
+pub fn knotrel_storage::wal::EpochHistory::from_runs(runs: alloc::vec::Vec<knotrel_storage::wal::EpochRun>) -> core::option::Option<Self>
 pub fn knotrel_storage::wal::EpochHistory::is_tagged(&self) -> bool
 pub fn knotrel_storage::wal::EpochHistory::last_epoch(&self) -> u64
 pub fn knotrel_storage::wal::EpochHistory::new(base: knotrel_storage::wal::CommitPosition, epoch: u64) -> Self
