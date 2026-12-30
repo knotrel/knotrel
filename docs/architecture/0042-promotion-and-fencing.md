@@ -26,7 +26,8 @@ Issue:
 [#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#162](https://github.com/knotrel/knotrel/issues/162) (manual promotion,
 1.9.0) and [#412](https://github.com/knotrel/knotrel/issues/412) (automatic
-failover, 1.10.0). Nothing in this ADR is implemented.
+failover, 1.10.0). Manual promotion is implemented for 1.9.0, as amended by
+ADR 0056. Automatic failover is not implemented.
 
 Amended on 2026-12-29 by
 [ADR 0056](0056-replicated-commits-and-the-turn.md): what a new leader may serve before its log is committed again
