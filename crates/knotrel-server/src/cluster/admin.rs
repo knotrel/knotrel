@@ -29,14 +29,17 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use knotrel_cluster::{
     CatalogEntry, Claim, ClusterNodeId, Conflict, ControlPlaneError, Drain, GraphState,
-    MigrationRecord, MoveRequest, MoveRequestState, NewMoveRequest, ReservationRequest,
+    MigrationRecord, MoveRequest, MoveRequestState, NewMoveRequest, ReplicaAck, ReplicaSet,
+    ReservationRequest,
 };
+use knotrel_storage::wal::CommitPosition;
 use serde::{Deserialize, Serialize};
 
 use super::ClusterNode;
 use super::placement::Capacity;
 use crate::api::{ErrorCode, Route, error_response};
 use crate::graphs::Graphs;
+use crate::replication::serve::Led;
 use crate::service::Service;
 
 /// Default page size of `GET /v1/cluster/graphs`.
@@ -198,6 +201,70 @@ struct GraphDetail {
     #[serde(rename = "move")]
     migration: Option<MoveView>,
     move_request: Option<MoveRequestView>,
+    replication: Option<ReplicationView>,
+}
+
+/// The wire form of a graph's replication.
+#[derive(Debug, Serialize)]
+struct ReplicationView {
+    /// `in_sync` or `leader`.
+    ack: &'static str,
+    min_in_sync: Option<u8>,
+    /// The nodes that must confirm a write, the owner included.
+    in_sync: Vec<String>,
+    /// Whether the owner accepts writes now; `None` on any other node.
+    accepts_writes: Option<bool>,
+    /// The end of the owner's log, as a decimal string.
+    position: Option<String>,
+    replicas: Vec<ReplicaView>,
+}
+
+/// The wire form of one replica. The owner alone knows more than its name.
+#[derive(Debug, Serialize)]
+struct ReplicaView {
+    node: String,
+    in_sync: bool,
+    /// The end of its log on disk; `None` before its first confirmation.
+    synced: Option<String>,
+    /// Up to where it has the graph in memory; `None` while it only stores
+    /// the log.
+    applied: Option<String>,
+    /// Milliseconds since its last confirmation.
+    confirmed_ms_ago: Option<u64>,
+}
+
+impl ReplicationView {
+    fn of(set: &ReplicaSet, led: Option<&Led>) -> Self {
+        let status = led.map(Led::status);
+        let text = |position: CommitPosition| position.get().to_string();
+        let replica = |node: &ClusterNodeId| {
+            let known = status.as_ref().and_then(|(status, applied)| {
+                Some((status.replicas.get(node)?, applied.get(node).copied()?))
+            });
+            ReplicaView {
+                node: node.as_str().to_owned(),
+                in_sync: set.in_sync.contains(node),
+                synced: known.map(|(known, _)| text(known.synced)),
+                applied: known.and_then(|(_, applied)| applied.map(text)),
+                confirmed_ms_ago: known
+                    .map(|(known, _)| u64::try_from(known.since.as_millis()).unwrap_or(u64::MAX)),
+            }
+        };
+        let (ack, min_in_sync) = match set.ack {
+            ReplicaAck::InSync { min_in_sync } => ("in_sync", Some(min_in_sync)),
+            ReplicaAck::Leader => ("leader", None),
+        };
+        Self {
+            ack,
+            min_in_sync,
+            in_sync: (set.in_sync.iter())
+                .map(|node| node.as_str().to_owned())
+                .collect(),
+            accepts_writes: status.as_ref().map(|(status, _)| status.accepts_writes),
+            position: status.as_ref().map(|(status, _)| text(status.synced)),
+            replicas: set.replicas.iter().map(replica).collect(),
+        }
+    }
 }
 
 /// The body of `POST /v1/cluster/graphs/{graph_id}/move`.
@@ -493,8 +560,8 @@ async fn graphs(
     })
 }
 
-/// `GET /v1/cluster/graphs/{graph_id}`: one graph's catalog entry, claim
-/// and planned move.
+/// `GET /v1/cluster/graphs/{graph_id}`: one graph's catalog entry, claim,
+/// planned move and replicas.
 async fn graph(Extension(cluster): Extension<ClusterNode>, Path(id): Path<String>) -> Response {
     let Some(id) = crate::graphs::graph_id(&id) else {
         return crate::graphs::not_found();
@@ -509,7 +576,10 @@ async fn graph(Extension(cluster): Extension<ClusterNode>, Path(id): Path<String
         let claim = plane.claim_of(graph.clone()).await?;
         let migration = plane.migration(graph.clone()).await?;
         let request = plane.move_request(graph.clone()).await?;
+        let led = cluster.leading().get(&graph);
+        let replicas = entry.value.replica_set.as_ref();
         Ok::<_, ControlPlaneError>(Some(GraphDetail {
+            replication: replicas.map(|set| ReplicationView::of(set, led.as_deref())),
             graph: GraphView::of(&entry.value, owner_registered),
             claim: claim.map(|claim| claim.value.into()),
             migration: migration.map(|record| record.value.into()),

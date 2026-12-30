@@ -86,6 +86,29 @@ struct Heard {
     at: Instant,
     /// The end of the leader's log at that fetch.
     end: CommitPosition,
+    /// What the replica had synced then.
+    synced: CommitPosition,
+}
+
+/// What the leader knows of one replica from its fetches in this epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Known {
+    pub(crate) synced: CommitPosition,
+    /// The time since the replica last confirmed what it has.
+    pub(crate) since: Duration,
+}
+
+/// A graph's replication, as its leader sees it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Status {
+    /// The end of the leader's synced log.
+    pub(crate) synced: CommitPosition,
+    /// `None` while the graph is not served.
+    pub(crate) commit: Option<CommitPosition>,
+    /// Whether a new write would be accepted.
+    pub(crate) accepts_writes: bool,
+    pub(crate) in_sync: BTreeSet<ClusterNodeId>,
+    pub(crate) replicas: BTreeMap<ClusterNodeId, Known>,
 }
 
 impl Commits {
@@ -193,7 +216,12 @@ impl Commits {
                     }
                 })
             };
-            let heard = Heard { caught_up, at, end };
+            let heard = Heard {
+                caught_up,
+                at,
+                end,
+                synced: fetch.end,
+            };
             state.heard.insert(fetch.node.clone(), heard);
             drop(state);
             if let Some(of) = &self.lag {
@@ -241,6 +269,25 @@ impl Commits {
             .iter()
             .filter(|node| caught_up(node).is_some_and(|at| at.elapsed() <= lag));
         fresh.find_map(|node| leader.add(node).ok())
+    }
+
+    /// What the leader knows now.
+    pub(crate) fn status(&self) -> Status {
+        let lagging = self.is_lagging();
+        let state = self.state.lock();
+        let known = |heard: &Heard| Known {
+            synced: heard.synced,
+            since: heard.at.elapsed(),
+        };
+        Status {
+            synced: state.leader.end(),
+            commit: state.leader.commit(),
+            accepts_writes: !state.ended && !lagging && state.leader.accepts_writes(),
+            in_sync: state.leader.others().cloned().collect(),
+            replicas: (state.heard.iter())
+                .map(|(node, heard)| (node.clone(), known(heard)))
+                .collect(),
+        }
     }
 
     /// Judges the members' lag only from now on: this node refused their

@@ -257,6 +257,7 @@ async fn one_graph_shows_its_claim_and_its_move() {
             "id": id, "tenant": null, "owner": "n0", "owner_registered": true,
             "epoch": "1", "state": "active", "movable": true,
             "claim": {"node": "n0", "epoch": "1"}, "move": null, "move_request": null,
+            "replication": null,
         })
     );
 

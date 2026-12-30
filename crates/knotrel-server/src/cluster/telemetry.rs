@@ -753,6 +753,46 @@ struct CapacityCollector {
     reservations: Arc<Mutex<Option<Held>>>,
 }
 
+impl CapacityCollector {
+    /// The graphs that this node leads with replicas, and the replicas that
+    /// it holds.
+    fn encode_replicas(&self, encoder: &mut DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        let signed = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        let node = self.node.upgrade();
+        let node = node.as_ref();
+        let led = node.map(|node| node.leading().counts()).unwrap_or_default();
+        let (applied, stored) = node
+            .map(|node| node.held_replicas().counts())
+            .unwrap_or_default();
+        for (name, help, label, values) in [
+            (
+                "knotrel_cluster_replicated_graphs",
+                "Graphs with replicas that this node leads, by whether it accepts their writes now: too few nodes in sync, or replicas too far behind, make it refuse them",
+                "writes",
+                [("accepted", led.accepting), ("refused", led.refusing)],
+            ),
+            (
+                "knotrel_cluster_graph_replicas",
+                "Replicas on other nodes of the graphs that this node leads, by state: in_sync, or behind (copying the graph, catching up or lost)",
+                "state",
+                [("in_sync", led.in_sync), ("behind", led.behind)],
+            ),
+            (
+                "knotrel_cluster_held_replicas",
+                "Replicas that this node keeps of graphs led by other nodes, by state: applied (the graph is in memory) or stored (only its log is kept, for want of memory)",
+                "state",
+                [("applied", applied), ("stored", stored)],
+            ),
+        ] {
+            let mut gauge = encoder.encode_descriptor(name, help, None, MetricType::Gauge)?;
+            for (value, count) in values {
+                ConstGauge::new(signed(count)).encode(gauge.encode_family(&[(label, value)])?)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Collector for CapacityCollector {
     fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
         let signed = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
@@ -772,6 +812,7 @@ impl Collector for CapacityCollector {
         ] {
             ConstGauge::new(signed(count)).encode(gauge.encode_family(&[("state", state)])?)?;
         }
+        self.encode_replicas(&mut encoder)?;
         let Some(held) = *self.reservations.lock() else {
             return Ok(());
         };

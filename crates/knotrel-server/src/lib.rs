@@ -369,7 +369,7 @@ fn build_router_from_service(
     // In cluster mode the internal listener serves migration transfers.
     migration::listener::start(&service, std::sync::Arc::default(), &config);
     // In cluster mode a node follows the graphs that it replicates.
-    replication::follow::start(service.cluster(), &config);
+    replication::follow::start(&service, &config);
     // And leads the replicated graphs that it claims.
     replication::members::start(&service);
     let backups = std::sync::Arc::new(backup::Backups::new(&config));

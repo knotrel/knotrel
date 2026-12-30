@@ -2897,6 +2897,10 @@ impl Service {
             let weak = Arc::downgrade(&service.0);
             let evictor = crate::residency::Evictor::start(move || {
                 weak.upgrade().is_some_and(|inner| {
+                    // Replicas first (ADR 0041 decision 5).
+                    if let Some(cluster) = &inner.cluster {
+                        cluster.held_replicas().evict(&inner.runtime);
+                    }
                     crate::residency::Evictor::evict(&inner.runtime);
                     true
                 })

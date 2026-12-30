@@ -168,7 +168,7 @@ impl Drop for Cluster {
 }
 
 fn follow(node: &Node) -> tokio::task::JoinHandle<()> {
-    let following = Following::new(node.cluster(), &node.config).unwrap();
+    let following = Following::new(&node.service, &node.config).unwrap();
     tokio::spawn(following.run())
 }
 
@@ -282,7 +282,7 @@ async fn only_a_replica_reads_the_graph() {
             end: CommitPosition::new(0),
             epochs: EpochHistory::new(CommitPosition::new(0), 0),
         };
-        serde_json::to_value(FetchBody::new(&fetch, CommitPosition::new(0))).unwrap()
+        serde_json::to_value(FetchBody::new(&fetch, CommitPosition::new(0), None)).unwrap()
     };
     let (n2, n3) = (&cluster.n2, &cluster.n3);
     let refused = (StatusCode::FORBIDDEN, "replica_refused".to_owned());

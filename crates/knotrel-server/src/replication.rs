@@ -25,6 +25,7 @@ pub(crate) mod follower;
 mod lag;
 mod leader;
 pub(crate) mod members;
+pub(crate) mod memory;
 mod replica;
 pub(crate) mod serve;
 pub(crate) mod setting;

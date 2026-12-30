@@ -282,3 +282,39 @@ fn a_merge_patch_keeps_what_it_leaves_out() {
         assert_eq!(merged, expected, "{patch} on {now:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operator_sees_the_replicas() {
+    let mut nodes = Nodes::unreplicated().await;
+    let path = format!("/v1/cluster/graphs/{}", nodes.id);
+    let view = async |node: &Node| get_json(&node.app, &path).await.1["replication"].clone();
+    assert_eq!(view(nodes.n1.node()).await, json!(null));
+
+    set(&nodes, 1, IN_SYNC).await.unwrap();
+    nodes.members_are(&["n1", "n2"]).await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    // The replica says what it applied with its next fetch.
+    eventually(async || view(nodes.n1.node()).await["replicas"][0]["applied"] == "3").await;
+    let mut seen = view(nodes.n1.node()).await;
+    assert!(seen["replicas"][0]["confirmed_ms_ago"].take().is_u64());
+    let replica = json!({"node": "n2", "in_sync": true, "synced": "3", "applied": "3",
+        "confirmed_ms_ago": null});
+    let expected = json!({"ack": "in_sync", "min_in_sync": 2, "in_sync": ["n1", "n2"],
+        "accepts_writes": true, "position": "3", "replicas": [replica]});
+    assert_eq!(seen, expected);
+    // Another node knows only what the catalog says.
+    let elsewhere = view(nodes.n2.node()).await;
+    assert_eq!(elsewhere["in_sync"], json!(["n1", "n2"]));
+    assert_eq!(elsewhere["accepts_writes"], json!(null));
+    assert_eq!(elsewhere["replicas"][0]["synced"], json!(null));
+    let counts = |node: &Node| node.cluster().leading().counts();
+    let led = counts(nodes.n1.node());
+    assert_eq!((led.accepting, led.in_sync, led.behind), (1, 1, 0));
+    assert_eq!(nodes.n2.node().cluster().held_replicas().counts(), (1, 0));
+
+    nodes.n2.crash().await;
+    nodes.members_are(&["n1"]).await;
+    eventually(async || view(nodes.n1.node()).await["accepts_writes"] == json!(false)).await;
+    let led = counts(nodes.n1.node());
+    assert_eq!((led.refusing, led.in_sync, led.behind), (1, 0, 1));
+}

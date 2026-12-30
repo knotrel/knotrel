@@ -24,10 +24,18 @@ pub(super) struct FetchBody {
     epochs: Vec<(u64, u64)>,
     /// The commit position the replica knows: a newer one is an answer.
     pub(super) commit: u64,
+    /// The position of the replica's graph in memory; absent while it is not
+    /// there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) applied: Option<u64>,
 }
 
 impl FetchBody {
-    pub(super) fn new(fetch: &Fetch, commit: CommitPosition) -> Self {
+    pub(super) fn new(
+        fetch: &Fetch,
+        commit: CommitPosition,
+        applied: Option<CommitPosition>,
+    ) -> Self {
         let runs = fetch.epochs.runs().iter();
         Self {
             node: fetch.node.as_str().to_owned(),
@@ -36,6 +44,7 @@ impl FetchBody {
             end: fetch.end.get(),
             epochs: runs.map(|run| (run.epoch, run.from.get())).collect(),
             commit: commit.get(),
+            applied: applied.map(CommitPosition::get),
         }
     }
 
@@ -160,7 +169,7 @@ mod tests {
     #[test]
     fn a_fetch_arrives_as_it_was_sent() {
         let sent = fetch();
-        let body = FetchBody::new(&sent, CommitPosition::new(6));
+        let body = FetchBody::new(&sent, CommitPosition::new(6), Some(CommitPosition::new(5)));
         let text = serde_json::to_string(&body).unwrap();
         let body: FetchBody = serde_json::from_str(&text).unwrap();
         let got = body.fetch().unwrap();
@@ -168,12 +177,12 @@ mod tests {
             (got.node, got.epoch, got.copy, got.end, got.epochs),
             (sent.node, sent.epoch, sent.copy, sent.end, sent.epochs)
         );
-        assert_eq!(body.commit, 6);
+        assert_eq!((body.commit, body.applied), (6, Some(5)));
     }
 
     #[test]
     fn a_fetch_that_no_replica_sends_is_refused() {
-        let good = FetchBody::new(&fetch(), CommitPosition::new(6));
+        let good = FetchBody::new(&fetch(), CommitPosition::new(6), None);
         let changed = |change: &dyn Fn(&mut FetchBody)| {
             let mut body = good.clone();
             change(&mut body);

@@ -162,6 +162,15 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
     let states = ["graphs", "quarantined", "foreign", "free"];
     assert_eq!(slots["state"], set(&states));
     assert_eq!(slots.len(), 1);
+    for (family, label, values) in [
+        ("replicated_graphs", "writes", ["accepted", "refused"]),
+        ("graph_replicas", "state", ["in_sync", "behind"]),
+        ("held_replicas", "state", ["applied", "stored"]),
+    ] {
+        let labels = label_values(&samples, &format!("knotrel_cluster_{family}"));
+        assert_eq!(labels[label], set(&values));
+        assert_eq!(labels.len(), 1);
+    }
 
     // Nothing else: every cluster family is listed here, and no series
     // carries a graph, tenant or node identifier.
@@ -184,6 +193,9 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
         "knotrel_cluster_reservation_refusals_total",
         "knotrel_cluster_moves_total",
         "knotrel_cluster_graph_slots",
+        "knotrel_cluster_replicated_graphs",
+        "knotrel_cluster_graph_replicas",
+        "knotrel_cluster_held_replicas",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -203,11 +215,11 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
     // 3 x 4 authentication counters, 6 probe counters, the fence and
     // exclusion gauges, 2 x 9 internal TLS refusal counters and 2 reload
     // counters, 2 x 6 placement counters, 4 reservation refusal counters, 5
-    // move counters and 4 slot gauges (no layout gauges without etcd, no
+    // move counters, 4 slot gauges and 3 x 2 replica gauges (no layout gauges without etcd, no
     // reservation gauges before the first reading).
     assert_eq!(
         samples.len(),
-        36 + (9 + 3 + 3) * 17 + 2 + 93 + 12 + 6 + 2 + 18 + 2 + 12 + 4 + 5 + 4
+        36 + (9 + 3 + 3) * 17 + 2 + 93 + 12 + 6 + 2 + 18 + 2 + 12 + 4 + 5 + 4 + 6
     );
 }
 

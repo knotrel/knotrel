@@ -6,8 +6,10 @@ use super::plan_tests::{Running, send, until};
 use super::replicated_tests::done;
 use super::*;
 use crate::replication::commit::Commits;
-use crate::replication::follower::{Failure, Followed, Follower};
+use crate::replication::follower::{Build, Failure, Followed, Follower};
+use crate::replication::memory::{HeldReplicas, Memory};
 use knotrel_cluster::Epoch;
+use knotrel_runtime::TenantId;
 use knotrel_storage::transfer::{CopyOptions, ReplicaCopy, TransferSource};
 use knotrel_storage::wal::EpochHistory;
 
@@ -65,8 +67,24 @@ impl Led {
     }
 
     fn follow(&self, copy: ReplicaCopy, checkpoint_bytes: u64) -> Follower {
-        let options = options(checkpoint_bytes);
-        Follower::open(copy, Epoch::new(3), settings(self.engine), options, 16).unwrap()
+        let runtime = knotrel_runtime::Runtime::new(knotrel_runtime::RuntimeConfig::default());
+        self.follow_within(copy, checkpoint_bytes, runtime)
+    }
+
+    /// As [`Self::follow`], under the budgets of `runtime`.
+    fn follow_within(
+        &self,
+        copy: ReplicaCopy,
+        checkpoint_bytes: u64,
+        runtime: knotrel_runtime::Runtime<GraphState>,
+    ) -> Follower {
+        let build = Build {
+            settings: settings(self.engine),
+            options: options(checkpoint_bytes),
+            dedup_capacity: 16,
+            memory: Memory::for_test(runtime),
+        };
+        Follower::open(copy, Epoch::new(3), build).unwrap()
     }
 
     fn fetch(&self, follower: &mut Follower) -> Result<Followed, Failure> {
@@ -120,11 +138,11 @@ async fn a_replica_confirms_then_applies_what_is_committed() {
             // Brings the record, which is not committed yet.
             assert_eq!(led.fetch(&mut replica), Ok(Followed::Records));
             assert_eq!(replica.copy().end(), at(end));
-            assert_eq!(replica.applied(), at(end - 1));
+            assert_eq!(replica.applied(), Some(at(end - 1)));
             assert!(!write.is_finished());
             // Confirms it, and learns that it is committed.
             assert_eq!(led.fetch(&mut replica), Ok(Followed::Records));
-            assert_eq!(replica.applied(), at(end));
+            assert_eq!(replica.applied(), Some(at(end)));
             done(write).await;
         }
         assert_eq!(replica.image_for_test(), led.image());
@@ -149,9 +167,10 @@ async fn a_restarted_replica_waits_to_learn_what_is_committed() {
             .unwrap()
             .unwrap();
         let mut replica = led.follow(copy, 0);
-        assert_eq!((replica.applied(), replica.copy().end()), (at(1), at(2)));
+        assert_eq!(replica.applied(), Some(at(1)));
+        assert_eq!(replica.copy().end(), at(2));
         led.fetch(&mut replica).unwrap();
-        assert_eq!(replica.applied(), at(2));
+        assert_eq!(replica.applied(), Some(at(2)));
         done(write).await;
         assert_eq!(replica.image_for_test(), led.image());
     }
@@ -182,7 +201,10 @@ async fn a_replica_checkpoints_only_what_is_committed() {
         .unwrap()
         .unwrap();
     let mut replica = led.follow(copy, 0);
-    assert_eq!((replica.applied(), replica.copy().end()), (at(2), at(3)));
+    assert_eq!(
+        (replica.applied(), replica.copy().end()),
+        (Some(at(2)), at(3))
+    );
     led.fetch(&mut replica).unwrap();
     done(behind).await;
     assert_eq!(replica.image_for_test(), led.image());
@@ -205,7 +227,8 @@ async fn records_that_were_never_committed_are_not_applied() {
     copy.log().append(&lost).unwrap();
     copy.log().sync().unwrap();
     let mut replica = led.follow(copy, 0);
-    assert_eq!((replica.applied(), replica.copy().end()), (at(1), at(2)));
+    assert_eq!(replica.applied(), Some(at(1)));
+    assert_eq!(replica.copy().end(), at(2));
     let write = led.write(vec![link(2, 3)], "k2");
     led.synced(2).await;
     let Ok(Followed::SetAside(aside)) = led.fetch(&mut replica) else {
@@ -252,5 +275,99 @@ async fn a_replica_that_gets_another_outcome_stops() {
         panic!("the replica goes on");
     };
     assert!(error.contains("record ending at 2"), "{error}");
-    assert_eq!((replica.applied(), replica.copy().end()), (at(1), at(2)));
+    assert_eq!(replica.applied(), Some(at(1)));
+    assert_eq!(replica.copy().end(), at(2));
+}
+
+/// A runtime with a global budget of `bytes`, evicting above 90 % of it.
+fn budget(bytes: u64) -> knotrel_runtime::Runtime<GraphState> {
+    use knotrel_runtime::{MemoryBudgets, ResidencyConfig, Runtime, RuntimeConfig};
+    let budgets = MemoryBudgets::new(bytes).unwrap();
+    let residency = ResidencyConfig::default().with_budgets(budgets);
+    Runtime::with_residency(RuntimeConfig::default(), residency, None)
+}
+
+/// Takes `bytes` of the global budget for something else.
+fn fill(
+    runtime: &knotrel_runtime::Runtime<GraphState>,
+    bytes: u64,
+) -> knotrel_runtime::Reservation {
+    runtime
+        .try_reserve(&TenantId::new("other").unwrap(), None, bytes)
+        .unwrap()
+}
+
+/// A replica over its budget confirms what its leader writes and applies it
+/// later: the leader never waits for the memory of another node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_without_room_goes_on_confirming() {
+    const BUDGET: u64 = 1 << 30;
+    let mut led = led(EngineConfig::ClusterForest).await;
+    let copy = led.copy();
+    let runtime = budget(BUDGET);
+    let mut replica = led.follow_within(copy, 0, runtime.clone());
+    let used = || runtime.memory_usage().unwrap().accounted_bytes;
+    let own = used();
+    assert!(own > 0);
+    let other = fill(&runtime, BUDGET - own);
+    // Enough nodes that the graph has to grow.
+    for end in 2..200 {
+        let write = led.write(vec![link(end, end + 1)], &format!("k{end}"));
+        led.synced(end).await;
+        led.fetch(&mut replica).unwrap();
+        led.fetch(&mut replica).unwrap();
+        done(write).await;
+    }
+    assert_eq!(replica.copy().end(), at(199));
+    assert!(replica.applied() < Some(at(199)));
+    assert!(used() <= BUDGET);
+    drop(other);
+    led.fetch(&mut replica).unwrap();
+    assert_eq!(replica.applied(), Some(at(199)));
+    assert_eq!(replica.image_for_test(), led.image());
+    drop(replica);
+    assert_eq!(used(), 0);
+}
+
+/// Without room for the graph, or after its eviction, a replica only stores
+/// the log; with room again it builds the graph from its copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_evicted_replica_goes_on_confirming() {
+    const BUDGET: u64 = 1 << 30;
+    let mut led = led(EngineConfig::ClusterForest).await;
+    let copy = led.copy();
+    let runtime = budget(BUDGET);
+    let other = fill(&runtime, BUDGET);
+    let mut replica = led.follow_within(copy, 0, runtime.clone());
+    assert_eq!(replica.applied(), None);
+    let mut end = 2;
+    let mut write = async |replica: &mut Follower| {
+        let write = led.write(vec![link(end, end + 1)], &format!("k{end}"));
+        led.synced(end).await;
+        led.fetch(replica).unwrap();
+        led.fetch(replica).unwrap();
+        done(write).await;
+        end += 1;
+    };
+    write(&mut replica).await;
+    assert_eq!((replica.applied(), replica.copy().end()), (None, at(2)));
+    assert_eq!(replica.checkpoint_if_due(None), Ok(None));
+    drop(other);
+    write(&mut replica).await;
+    assert_eq!(replica.applied(), Some(at(3)));
+
+    let held = HeldReplicas::default();
+    let graph = knotrel_cluster::GraphId::new("g").unwrap();
+    held.add(graph, TenantId::local_default(), true, replica.hot());
+    assert_eq!(held.counts(), (1, 0));
+    held.evict(&runtime);
+    assert_eq!(replica.applied(), Some(at(3)), "below the mark");
+    let own = runtime.memory_usage().unwrap().accounted_bytes;
+    let other = fill(&runtime, BUDGET - own);
+    held.evict(&runtime);
+    assert_eq!((replica.applied(), held.counts()), (None, (0, 1)));
+    drop(other);
+    write(&mut replica).await;
+    assert_eq!(replica.applied(), Some(at(4)));
+    assert_eq!(replica.image_for_test(), led.image());
 }

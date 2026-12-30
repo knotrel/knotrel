@@ -31,7 +31,7 @@ use knotrel_storage::transfer::{TransferError, TransferSource, write_record_chun
 use knotrel_storage::wal::{CommitPosition, HoldId, LogStore};
 use parking_lot::Mutex;
 
-use super::commit::Commits;
+use super::commit::{Commits, Status};
 use super::leader::FetchDecision;
 use super::wire::{CopyBody, FetchBody, Head};
 use crate::cluster::ClusterNode;
@@ -196,7 +196,25 @@ impl Leading {
         self.claims.lock().contains_key(graph)
     }
 
-    pub(super) fn get(&self, graph: &GraphId) -> Option<Arc<Led>> {
+    /// Counts the graphs led here, and their replicas.
+    pub(crate) fn counts(&self) -> Counts {
+        let graphs: Vec<_> = self.graphs.lock().values().cloned().collect();
+        let mut counts = Counts::default();
+        for led in graphs {
+            let status = led.commits.status();
+            let accepts = u64::from(status.accepts_writes);
+            counts.accepting += accepts;
+            counts.refusing += 1 - accepts;
+            for node in &led.replicas.lock().nodes {
+                let member = u64::from(status.in_sync.contains(node));
+                counts.in_sync += member;
+                counts.behind += 1 - member;
+            }
+        }
+        counts
+    }
+
+    pub(crate) fn get(&self, graph: &GraphId) -> Option<Arc<Led>> {
         self.graphs.lock().get(graph).cloned()
     }
 
@@ -245,6 +263,17 @@ struct Replicas {
     /// `None` without replicas.
     ack: Option<ReplicaAck>,
     holds: BTreeMap<ClusterNodeId, (HoldId, CommitPosition)>,
+    /// Up to where each has the graph in memory, as it last said.
+    applied: BTreeMap<ClusterNodeId, Option<CommitPosition>>,
+}
+
+/// How many graphs this node leads with replicas, and of these replicas.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub(crate) accepting: u64,
+    pub(crate) refusing: u64,
+    pub(crate) in_sync: u64,
+    pub(crate) behind: u64,
 }
 
 impl std::fmt::Debug for Led {
@@ -288,7 +317,24 @@ impl Led {
         for (_, (hold, _)) in gone {
             let _ = self.log.release_hold(hold);
         }
+        replicas.applied.retain(|node, _| nodes.contains(node));
         replicas.nodes = nodes;
+    }
+
+    /// What the leader knows of its replicas, and up to where each has the
+    /// graph in memory.
+    pub(crate) fn status(&self) -> (Status, BTreeMap<ClusterNodeId, Option<CommitPosition>>) {
+        let applied = self.replicas.lock().applied.clone();
+        (self.commits.status(), applied)
+    }
+
+    /// Notes what `node` says to have in memory.
+    fn has_applied(&self, node: &ClusterNodeId, applied: Option<u64>) {
+        let mut replicas = self.replicas.lock();
+        if replicas.nodes.contains(node) {
+            let applied = applied.map(CommitPosition::new);
+            replicas.applied.insert(node.clone(), applied);
+        }
     }
 
     /// When the graph's writes are acknowledged; `None` once it has no
@@ -537,6 +583,7 @@ async fn fetch(
         FetchDecision::NewCopy => return Ok(octets(Head::NewCopy.line())),
         FetchDecision::Stale => return Err(not_leading()),
     }
+    led.has_applied(&node, body.applied);
     let known = CommitPosition::new(body.commit);
     let mut progress = led.commits.progress();
     let news = progress.wait_for(|now| now.synced > fetch.end || now.commit > Some(known));
