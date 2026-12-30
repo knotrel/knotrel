@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use knotrel_cluster::MemoryControlPlane;
@@ -139,27 +140,37 @@ async fn nfs_concurrent_backups_have_one_winner_and_are_listed_whole() {
         }
         graphs.push(id);
     }
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let verified = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
     // Each mount is read while the other writes: what is there is whole.
     let readers: Vec<_> = [m0.clone(), m1]
         .into_iter()
-        .map(|dir| {
-            let done = Arc::clone(&done);
+        .enumerate()
+        .map(|(reader, dir)| {
+            let (done, verified) = (Arc::clone(&done), Arc::clone(&verified));
             std::thread::spawn(move || {
                 let storage = BackupStorage::new(dir.clone(), Duration::from_secs(30));
-                let mut verified = 0;
-                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                while !done.load(Ordering::Relaxed) {
                     for found in storage.list(&|_| true).unwrap() {
                         let set = dir.join(&found.manifest.backup_id);
                         verify_backup(&set, &ImageLimits::default()).unwrap();
-                        verified += 1;
+                        verified[reader].fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                verified
             })
         })
         .collect();
-    for round in 0..ROUNDS {
+    // A mount may list the directory from its attribute cache for up to a
+    // minute: write on until both readers have seen a set.
+    let started = Instant::now();
+    let unseen = || verified.iter().any(|n| n.load(Ordering::Relaxed) == 0);
+    let mut rounds = 0;
+    while rounds < ROUNDS || (unseen() && started.elapsed() < Duration::from_secs(70)) {
+        if rounds >= ROUNDS {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let round = rounds;
+        rounds += 1;
         let paths = graphs.iter().map(|id| format!("/v1/graphs/{id}/backups"));
         let paths: Vec<_> = paths.collect();
         let body = json!({"backup_id": format!("same-{round}")});
@@ -177,14 +188,14 @@ async fn nfs_concurrent_backups_have_one_winner_and_are_listed_whole() {
         let refused = if s0 == StatusCode::CONFLICT { &b0 } else { &b1 };
         assert_eq!(refused["code"], "backup_exists", "{refused}");
     }
-    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    done.store(true, Ordering::Relaxed);
     for reader in readers {
-        let verified = reader.join().unwrap();
-        println!("verified {verified} sets while they were written");
-        assert!(verified > 0);
+        reader.join().unwrap();
     }
+    println!("verified {verified:?} sets in {rounds} rounds of writing");
+    assert!(!unseen(), "{verified:?}");
     let storage = BackupStorage::new(m0, Duration::from_secs(30));
-    assert_eq!(storage.list(&|_| true).unwrap().len(), ROUNDS);
+    assert_eq!(storage.list(&|_| true).unwrap().len(), rounds);
 }
 
 /// Sends a request to `node` in a task of its own.
