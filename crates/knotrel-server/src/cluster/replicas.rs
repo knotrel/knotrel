@@ -12,9 +12,8 @@
 use knotrel_cluster::{ClusterNodeId, NodeRegistration, Versioned};
 use serde::{Deserialize, Serialize};
 
-/// The version of the replication protocol this release speaks: `None`
-/// until it serves the fetch route (step 4 of ADR 0056).
-const PROTOCOL: Option<u32> = None;
+/// The version of the replication protocol this release speaks.
+const PROTOCOL: Option<u32> = Some(1);
 
 /// What a node states about replication, in its
 /// [advertisement](super::placement).

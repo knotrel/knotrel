@@ -2,16 +2,19 @@
 //! short lock of ADR 0056 decision 4, for the writer that waits for a commit
 //! and for the replicas' fetches.
 
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
-use knotrel_cluster::Epoch;
+use knotrel_cluster::{ClusterNodeId, Epoch};
 use knotrel_runtime::{CommitGate, Wait, Waiting};
 use knotrel_storage::wal::{CommitPosition, EpochHistory};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 
 use super::CopyId;
-use super::leader::{Change, ChangeRefused, Fetch, FetchDecision, InSyncSet, Leader, StillMember};
+#[cfg(test)]
+use super::leader::ChangeRefused;
+use super::leader::{Change, Fetch, FetchDecision, InSyncSet, Leader, StillMember};
 
 /// How often a waiting commit checks the claim and refuses the writes queued
 /// behind it. A confirmation wakes it at once.
@@ -42,6 +45,23 @@ struct State {
     leader: Leader,
     /// Set for good when the node stops leading, or stops.
     ended: bool,
+    /// When each replica was last known to have the whole log.
+    heard: BTreeMap<ClusterNodeId, Heard>,
+    /// No member counts as lagging for what happened before this instant.
+    since: Instant,
+}
+
+/// The last fetch of a replica.
+#[derive(Debug, Clone, Copy)]
+struct Heard {
+    /// The latest instant at which the replica had everything that the
+    /// leader had synced. A replica that fetches all the time under constant
+    /// writes is never level with the log when it asks, so it also counts if
+    /// it now has what was synced at its fetch before.
+    caught_up: Option<Instant>,
+    at: Instant,
+    /// The end of the leader's log at that fetch.
+    end: CommitPosition,
 }
 
 impl Commits {
@@ -53,6 +73,8 @@ impl Commits {
             state: Mutex::new(State {
                 leader,
                 ended: false,
+                heard: BTreeMap::new(),
+                since: Instant::now(),
             }),
             moved: Condvar::new(),
             progress: watch::Sender::new(Progress { synced, commit }),
@@ -88,24 +110,87 @@ impl Commits {
     /// Takes in a fetch and decides the answer; `epochs` are those of the
     /// leader's log. The caller has checked the peer and its membership.
     pub(super) fn fetch(&self, epochs: &EpochHistory, fetch: &Fetch) -> FetchDecision {
-        self.with(|leader| leader.fetch(epochs, fetch))
+        let decision = self.with(|leader| leader.fetch(epochs, fetch));
+        if decision == FetchDecision::Records {
+            let mut state = self.state.lock();
+            let (at, end) = (Instant::now(), state.leader.end());
+            let before = state.heard.get(&fetch.node).copied();
+            let caught_up = if fetch.end >= end {
+                Some(at)
+            } else {
+                before.and_then(|before| {
+                    if fetch.end >= before.end {
+                        Some(before.at)
+                    } else {
+                        before.caught_up
+                    }
+                })
+            };
+            let heard = Heard { caught_up, at, end };
+            state.heard.insert(fetch.node.clone(), heard);
+        }
+        decision
+    }
+
+    /// The change of the in-sync set to send to etcd now, if any: the one
+    /// without an answer, again; a member to remove, because it lost its copy
+    /// or has not had the whole log for longer than `lag`; or one of
+    /// `replicas` to add, because it has.
+    pub(super) fn next_change(
+        &self,
+        replicas: &BTreeSet<ClusterNodeId>,
+        lag: Duration,
+    ) -> Option<Change> {
+        let mut state = self.state.lock();
+        let State {
+            leader,
+            ended,
+            heard,
+            since,
+        } = &mut *state;
+        if *ended {
+            return None;
+        }
+        if let Some(change) = leader.in_flight() {
+            return Some(change.clone());
+        }
+        let caught_up = |node: &ClusterNodeId| heard.get(node).and_then(|heard| heard.caught_up);
+        let left = |node: &&ClusterNodeId| {
+            let last = caught_up(node).map_or(*since, |at| at.max(*since));
+            leader.lost_copy(node) || last.elapsed() > lag
+        };
+        let leaves = leader.others().find(left).cloned();
+        if let Some(node) = leaves {
+            return leader.remove(&node).ok();
+        }
+        // An old confirmation is not enough: a node that is down has all of a
+        // log that does not grow.
+        let mut fresh = replicas
+            .iter()
+            .filter(|node| caught_up(node).is_some_and(|at| at.elapsed() <= lag));
+        fresh.find_map(|node| leader.add(node).ok())
+    }
+
+    /// Judges the members' lag only from now on: this node refused their
+    /// fetches until now.
+    pub(super) fn restart_lag(&self) {
+        self.state.lock().since = Instant::now();
+    }
+
+    /// Whether the graph cannot be served, because its last records may never
+    /// have been committed.
+    pub(super) fn in_doubt(&self) -> bool {
+        self.state.lock().leader.commit().is_none()
+    }
+
+    /// Whether [`end`](Self::end) was called, or a commit lost the claim.
+    pub(super) fn has_ended(&self) -> bool {
+        self.state.lock().ended
     }
 
     /// See [`Leader::start_copy`].
-    pub(super) fn start_copy(
-        &self,
-        node: &knotrel_cluster::ClusterNodeId,
-        id: CopyId,
-    ) -> Result<(), StillMember> {
+    pub(super) fn start_copy(&self, node: &ClusterNodeId, id: CopyId) -> Result<(), StillMember> {
         self.with(|leader| leader.start_copy(node, id))
-    }
-
-    /// See [`Leader::add`].
-    pub(super) fn add(
-        &self,
-        node: &knotrel_cluster::ClusterNodeId,
-    ) -> Result<Change, ChangeRefused> {
-        self.with(|leader| leader.add(node))
     }
 
     /// See [`Leader::observe`].
@@ -166,10 +251,15 @@ impl CommitGate for Commits {
 
 #[cfg(test)]
 impl Commits {
+    /// See [`Leader::add`].
+    pub(super) fn add(&self, node: &ClusterNodeId) -> Result<Change, ChangeRefused> {
+        self.with(|leader| leader.add(node))
+    }
+
     /// The leader `n1` of epoch 3 at level `in_sync`, with `min_in_sync` 2.
     pub(crate) fn for_test(members: &[&str], synced: u64, known: u64) -> std::sync::Arc<Self> {
         let set = Self::set_for_test(1, members);
-        let node = knotrel_cluster::ClusterNodeId::new("n1").unwrap();
+        let node = ClusterNodeId::new("n1").unwrap();
         let level = super::AckLevel::InSync { min_in_sync: 2 };
         let (synced, known) = (CommitPosition::new(synced), CommitPosition::new(known));
         let epoch = Epoch::new(3);
@@ -180,7 +270,7 @@ impl Commits {
     fn set_for_test(revision: u64, members: &[&str]) -> InSyncSet {
         let members = members
             .iter()
-            .map(|id| knotrel_cluster::ClusterNodeId::new(*id).unwrap())
+            .map(|id| ClusterNodeId::new(*id).unwrap())
             .collect();
         InSyncSet {
             revision: knotrel_cluster::Revision::new(revision),
@@ -201,7 +291,7 @@ impl Commits {
         end: u64,
     ) {
         let fetch = Fetch {
-            node: knotrel_cluster::ClusterNodeId::new(node).unwrap(),
+            node: ClusterNodeId::new(node).unwrap(),
             epoch: self.epoch,
             copy: CopyId(1),
             end: CommitPosition::new(end),
@@ -212,13 +302,12 @@ impl Commits {
 
     /// Asks etcd to add `node`; the answer is still to come.
     pub(crate) fn add_for_test(&self, node: &str) {
-        self.add(&knotrel_cluster::ClusterNodeId::new(node).unwrap())
-            .unwrap();
+        self.add(&ClusterNodeId::new(node).unwrap()).unwrap();
     }
 
     /// Lets `node` start the copy `id`.
     pub(crate) fn start_copy_for_test(&self, node: &str, id: u128) {
-        let node = knotrel_cluster::ClusterNodeId::new(node).unwrap();
+        let node = ClusterNodeId::new(node).unwrap();
         self.start_copy(&node, CopyId(id)).unwrap();
     }
 

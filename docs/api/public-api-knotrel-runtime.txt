@@ -771,6 +771,7 @@ pub fn knotrel_runtime::GraphHandle::tenant(&self) -> &knotrel_runtime::TenantId
 #[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::try_raw_write(&self) -> core::option::Option<impl core::ops::deref::DerefMut<Target = S> + '_>
 pub fn knotrel_runtime::GraphHandle::withhold(&self, withheld: bool)
 pub fn knotrel_runtime::GraphHandle::write_now<R>(&self, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::GraphUnavailable>
+pub fn knotrel_runtime::GraphHandle::write_withheld<R>(&self, deadline: std::time::Instant, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::GraphUnavailable>
 pub struct knotrel_runtime::GraphId(_);
 impl core::clone::Clone for knotrel_runtime::GraphId
 impl core::cmp::Eq for knotrel_runtime::GraphId

@@ -3073,6 +3073,11 @@ impl Service {
         self.cluster.as_ref()
     }
 
+    /// Whether the server is shutting down.
+    pub(crate) fn is_draining(&self) -> bool {
+        self.lifecycle.phase() == crate::Phase::Draining
+    }
+
     /// A reference that does not keep the service alive, for background
     /// tasks that must end with it (a live task would otherwise hold the
     /// data directory's files open).
@@ -3872,6 +3877,7 @@ impl Service {
             JobKind::Operation => RequestKind::Operation,
             _ => RequestKind::Batch,
         };
+        let deadline = tokio::time::Instant::now() + self.load_wait * 9 / 10;
         let encoded = encode_operations(request, &operations);
         let stamp = key.map(|key| knotrel_storage::wal::IdempotencyStamp {
             request_digest: request_digest(&encoded),
@@ -3948,9 +3954,19 @@ impl Service {
                 Err(_) => Err(service.refuse_failed()),
             }
         });
-        let answer = self
-            .join_worker_on(target, JobEffect::MayChangeState, handle)
-            .await?;
+        let joined = self.join_worker_on(target, JobEffect::MayChangeState, handle);
+        let answer = if self.waits_for_replicas(target) {
+            // The write goes on without its caller, whose answer must say
+            // that its outcome is unknown (ADR 0056 decision 2): it is given
+            // before the request timeout, which cannot.
+            tokio::time::timeout_at(deadline, joined)
+                .await
+                .unwrap_or(Err(ServiceError::Cluster(
+                    ClusterRefusal::CommitUnconfirmed,
+                )))?
+        } else {
+            joined.await?
+        };
         match answer {
             DurableAnswer::Applied {
                 result,
@@ -3964,6 +3980,14 @@ impl Service {
             DurableAnswer::Replayed(result) => Ok(result.with_graph_id(graph_id)),
             DurableAnswer::KeyReused => Err(ServiceError::IdempotencyKeyReused),
         }
+    }
+
+    /// Whether the writes of `target` are committed by its replicas too.
+    fn waits_for_replicas(&self, target: &Target) -> bool {
+        self.cluster().is_some_and(|cluster| {
+            let handle = target.handle(self);
+            cluster.leading().waits_for_replicas(handle.id())
+        })
     }
 
     /// Starts an automatic checkpoint of a durable graph in the background.

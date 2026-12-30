@@ -24,8 +24,8 @@ use axum::extract::{DefaultBodyLimit, Extension, Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use knotrel_cluster::{ClusterNodeId, ControlPlaneError, GraphId};
-use knotrel_runtime::GraphHandle;
+use knotrel_cluster::{ClusterNodeId, ControlPlaneError, Epoch, GraphId};
+use knotrel_runtime::{GraphHandle, GraphStatus};
 use knotrel_storage::checkpoint::CheckpointStore;
 use knotrel_storage::transfer::{TransferError, TransferSource, write_record_chunk};
 use knotrel_storage::wal::{CommitPosition, HoldId, LogStore};
@@ -59,6 +59,11 @@ const REGISTRATIONS_FOR: Duration = Duration::from_secs(1);
 #[derive(Debug, Default)]
 pub(crate) struct Leading {
     graphs: Mutex<HashMap<GraphId, Arc<Led>>>,
+    /// The graphs with replicas that this node claims and does not lead yet.
+    /// They are withheld; who serves one again holds this lock.
+    claims: Mutex<HashMap<GraphId, Claimed>>,
+    /// Signalled when there is a new claim.
+    news: tokio::sync::Notify,
     /// The registrations last read, and when. The lock is held for the read,
     /// so requests that come together share one.
     registered: tokio::sync::Mutex<Option<(Instant, Arc<[identity::Registered]>)>>,
@@ -66,7 +71,76 @@ pub(crate) struct Leading {
     copying: tokio::sync::Mutex<()>,
 }
 
+/// A claimed graph that waits to be led ([`super::members`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct Claimed {
+    /// `None` while the claim is on its way.
+    epoch: Option<Epoch>,
+    /// Whether leading it failed.
+    failed: bool,
+}
+
 impl Leading {
+    /// Withholds `graph`, which has replicas, before this node claims it:
+    /// it answers nothing until it is led in the new epoch.
+    pub(crate) fn withhold(&self, graph: &GraphId, handle: &GraphHandle<GraphState>) {
+        let mut claims = self.claims.lock();
+        claims.insert(graph.clone(), Claimed::default());
+        handle.withhold(true);
+    }
+
+    /// Notes that this node holds the claim of a withheld graph.
+    pub(crate) fn claimed(&self, graph: &GraphId, epoch: Epoch) {
+        let claimed = Claimed {
+            epoch: Some(epoch),
+            failed: false,
+        };
+        self.claims.lock().insert(graph.clone(), claimed);
+        self.news.notify_one();
+    }
+
+    /// The claimed graphs to lead, with the epoch of the claim.
+    pub(super) fn to_lead(&self) -> Vec<(GraphId, Epoch)> {
+        let claims = self.claims.lock();
+        let claimed = claims.iter();
+        claimed
+            .filter_map(|(graph, claimed)| Some((graph.clone(), claimed.epoch?)))
+            .collect()
+    }
+
+    /// Waits for a new claim.
+    pub(super) async fn news(&self) {
+        self.news.notified().await;
+    }
+
+    /// Notes that nothing is left to do for the claim of `epoch`.
+    pub(super) fn settled(&self, graph: &GraphId, epoch: Epoch) {
+        let mut claims = self.claims.lock();
+        if claims.get(graph).is_some_and(|c| c.epoch == Some(epoch)) {
+            claims.remove(graph);
+        }
+    }
+
+    /// Notes that leading the claim of `epoch` failed. Returns whether it is
+    /// the first time.
+    pub(super) fn failed(&self, graph: &GraphId, epoch: Epoch) -> bool {
+        let mut claims = self.claims.lock();
+        let claimed = claims.get_mut(graph).filter(|c| c.epoch == Some(epoch));
+        claimed.is_some_and(|claimed| !std::mem::replace(&mut claimed.failed, true))
+    }
+
+    /// Serves `graph` if its whole log is committed, unless a later claim is
+    /// on its way.
+    pub(super) fn serve(&self, graph: &GraphId, led: &Led) {
+        let claims = self.claims.lock();
+        let later = claims
+            .get(graph)
+            .is_some_and(|claimed| claimed.epoch != Some(led.commits.epoch()));
+        if !later && !led.commits.has_ended() && !led.commits.in_doubt() {
+            led.handle.withhold(false);
+        }
+    }
+
     /// Serves the replicas of `graph` through `led` from now on.
     pub(super) fn insert(&self, graph: GraphId, led: Arc<Led>) {
         let replaced = self.graphs.lock().insert(graph, led);
@@ -76,12 +150,23 @@ impl Leading {
     }
 
     /// Stops leading `graph`: its replicas are refused, and no more of its
-    /// writes commit.
-    pub(super) fn remove(&self, graph: &GraphId) {
-        let removed = self.graphs.lock().remove(graph);
-        if let Some(removed) = removed {
-            removed.commits.end();
-        }
+    /// writes commit. Returns the commit position, if this node knew it.
+    pub(super) fn remove(&self, graph: &GraphId) -> Option<CommitPosition> {
+        let removed = self.graphs.lock().remove(graph)?;
+        removed.commits.end();
+        removed.commits.progress().borrow().commit
+    }
+
+    /// Whether `graph` is led through `led` and not through a later one.
+    pub(super) fn leads_through(&self, graph: &GraphId, led: &Arc<Led>) -> bool {
+        let graphs = self.graphs.lock();
+        graphs.get(graph).is_some_and(|now| Arc::ptr_eq(now, led))
+    }
+
+    /// Whether the writes of the local graph `id` wait for replicas.
+    pub(crate) fn waits_for_replicas(&self, id: &knotrel_runtime::GraphId) -> bool {
+        let graphs = self.graphs.lock();
+        !graphs.is_empty() && GraphId::new(id.as_str()).is_ok_and(|id| graphs.contains_key(&id))
     }
 
     pub(super) fn get(&self, graph: &GraphId) -> Option<Arc<Led>> {
@@ -165,6 +250,23 @@ impl Led {
             let _ = self.log.release_hold(hold);
         }
         replicas.nodes = nodes;
+    }
+
+    pub(super) fn commits(&self) -> &Commits {
+        &self.commits
+    }
+
+    pub(super) fn replicas(&self) -> BTreeSet<ClusterNodeId> {
+        self.replicas.lock().nodes.clone()
+    }
+
+    /// Whether the graph is being deleted or was quarantined. Its handle must
+    /// go then: a deletion waits for it.
+    pub(super) fn is_gone(&self) -> bool {
+        matches!(
+            self.handle.status(),
+            GraphStatus::Deleting | GraphStatus::Quarantined
+        )
     }
 
     fn has_replica(&self, node: &ClusterNodeId) -> bool {
@@ -313,7 +415,7 @@ async fn admitted(
 
 /// Whether this node holds the claim that `led` commits under, and its lease
 /// is valid now.
-fn leads(cluster: &ClusterNode, led: &Led) -> bool {
+pub(super) fn leads(cluster: &ClusterNode, led: &Led) -> bool {
     cluster.serving_epoch(led.handle.id()) == Some(led.commits.epoch())
 }
 

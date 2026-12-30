@@ -1671,6 +1671,32 @@ impl ClusterNode {
         Ok(epoch)
     }
 
+    /// Claims the graph of `entry`, whose copy this node has, at the next
+    /// epoch ([`Self::claim`]). One with replicas answers nothing until this
+    /// node leads it in that epoch ([`crate::replication::members`]).
+    async fn claim_again(
+        &self,
+        tenant: &knotrel_runtime::TenantId,
+        entry: &CatalogEntry,
+    ) -> Result<Epoch, ControlPlaneError> {
+        let graph = &entry.graph;
+        let replicated = entry.replica_set.is_some();
+        if replicated {
+            let handle = knotrel_runtime::GraphId::parse(graph.as_str())
+                .ok()
+                .and_then(|id| self.inner.runtime.get(tenant, &id).ok());
+            let handle = handle.ok_or_else(|| {
+                ControlPlaneError::Unavailable("the replicated graph is not on this node".into())
+            })?;
+            self.leading().withhold(graph, &handle);
+        }
+        let epoch = self.claim(tenant, graph, entry.epoch).await?;
+        if replicated {
+            self.leading().claimed(graph, epoch);
+        }
+        Ok(epoch)
+    }
+
     /// Holds the claim of `key` at `epoch`, granted under `lease`, unless
     /// that lease was lost while the claim was in flight (which dropped
     /// every claim).
@@ -1911,7 +1937,7 @@ impl ClusterNode {
             }
             // A claim binds to the lease held when it is sent: if `lease`
             // was lost meanwhile, it fails, and the next join retries.
-            if let Err(error) = self.claim(&tenant, &graph, entry.epoch).await {
+            if let Err(error) = self.claim_again(&tenant, &entry).await {
                 tracing::warn!(graph = %key, %error, "claiming the graph again failed");
             }
         }
@@ -2077,7 +2103,7 @@ impl ClusterNode {
             self.forget(graph.as_str());
             return Adoption::Quarantined;
         }
-        let epoch = match self.claim(tenant, graph, current).await {
+        let epoch = match self.claim_again(tenant, &entry.value).await {
             Ok(epoch) => epoch,
             Err(error) => {
                 tracing::info!(%graph, %error, "claiming the graph again failed; adoption retries");

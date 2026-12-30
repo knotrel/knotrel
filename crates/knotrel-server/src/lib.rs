@@ -370,6 +370,8 @@ fn build_router_from_service(
     migration::listener::start(&service, std::sync::Arc::default(), &config);
     // In cluster mode a node follows the graphs that it replicates.
     replication::follow::start(service.cluster(), &config);
+    // And leads the replicated graphs that it claims.
+    replication::members::start(&service);
     let backups = std::sync::Arc::new(backup::Backups::new(&config));
     let ready_lifecycle = lifecycle.clone();
     let cluster_ready_lifecycle = lifecycle.clone();

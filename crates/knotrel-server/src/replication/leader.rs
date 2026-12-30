@@ -139,6 +139,24 @@ impl Leader {
         self.commit
     }
 
+    /// The end of the leader's own synced log.
+    pub(super) fn end(&self) -> CommitPosition {
+        self.synced
+    }
+
+    /// The members that must confirm a commit besides the leader itself.
+    pub(super) fn others(&self) -> impl Iterator<Item = &ClusterNodeId> {
+        self.set.members.iter().filter(|node| **node != self.node)
+    }
+
+    /// Whether `node` has asked for a new copy and has confirmed nothing
+    /// with it yet.
+    pub(super) fn lost_copy(&self, node: &ClusterNodeId) -> bool {
+        self.copies
+            .get(node)
+            .is_some_and(|copy| copy.synced.is_none())
+    }
+
     /// Whether new writes may be planned: the graph is served, and the set
     /// is large enough to commit them.
     pub(super) fn accepts_writes(&self) -> bool {

@@ -22,11 +22,11 @@ use super::wire::{CopyBody, FetchBody, Head, path};
 use super::{AckLevel, CopyId};
 use crate::migration::test_support::*;
 
-fn n(name: &str) -> ClusterNodeId {
+pub(super) fn n(name: &str) -> ClusterNodeId {
     ClusterNodeId::new(name).unwrap()
 }
 
-fn names(nodes: &[&str]) -> BTreeSet<ClusterNodeId> {
+pub(super) fn names(nodes: &[&str]) -> BTreeSet<ClusterNodeId> {
     nodes.iter().map(|name| n(name)).collect()
 }
 
@@ -185,7 +185,7 @@ fn in_sync(entry: &Versioned<CatalogEntry>) -> InSyncSet {
 }
 
 /// Writes the graph's replica set, as its leader `n1` does.
-async fn change(
+pub(super) async fn change(
     n1: &Node,
     graph: &GraphId,
     replicas: Option<&[&str]>,
