@@ -144,8 +144,8 @@ mod serve;
 mod service;
 mod snapshot;
 pub use configuration::{
-    AntiAffinity, ClusterSettings, ConfigError, EtcdAuthMode, InternalTlsMode, ServerConfig,
-    ServerMode,
+    AntiAffinity, ClusterSettings, ConfigError, EtcdAuthMode, InternalTlsMode, ReplicationLimits,
+    ServerConfig, ServerMode,
 };
 #[cfg(feature = "test-support")]
 pub use lifecycle::{GateDecision, WorkerPauseHandle};

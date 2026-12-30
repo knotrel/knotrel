@@ -82,7 +82,7 @@ impl Cluster {
             })
             .unwrap();
         let log = Arc::clone(&stores.0);
-        let led = Arc::new(Led::new(Arc::clone(&commits), handle, stores));
+        let led = Arc::new(Led::new(Arc::clone(&commits), handle, stores, 1));
         led.set_replicas(names(&["n2"]));
         n1.cluster()
             .leading()

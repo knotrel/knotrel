@@ -18,9 +18,8 @@ use super::leader::{FetchDecision, InSyncSet};
 use super::members::{Start, lead};
 use super::network_tests::{IN_SYNC, change_at, n, names};
 use super::{CopyId, leader};
+use crate::ReplicationLimits;
 use crate::migration::test_support::*;
-
-const LAG: Duration = Duration::from_millis(1500);
 
 // ----- When a change is asked for -------------------------------------------
 
@@ -123,6 +122,14 @@ fn build(name: &'static str) -> Build {
         server: Some(Box::new(|config| {
             config.with_request_timeout(Duration::from_secs(3)).unwrap()
         })),
+        settings: Some(Box::new(|settings| {
+            let limits = ReplicationLimits {
+                lag_timeout: Duration::from_secs(2),
+                max_lag: Duration::from_secs(1),
+                ..ReplicationLimits::default()
+            };
+            settings.with_replication_limits(limits).unwrap()
+        })),
         ..Build::default()
     }
 }
@@ -150,7 +157,7 @@ impl Nodes {
         let service = nodes.n1.node().service.clone();
         let led = async move {
             let cluster = service.cluster().unwrap();
-            lead(&service, cluster, &entry, Start::Enabled, LAG).await
+            lead(&service, cluster, &entry, Start::Enabled).await
         };
         // In the process, so that its tasks end with a crash.
         nodes.n1.spawn(led).await.unwrap().unwrap();

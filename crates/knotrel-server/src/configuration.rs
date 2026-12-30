@@ -94,6 +94,11 @@ enum Setting {
     ClusterCutoverTimeoutMs,
     ClusterTenantMaxGraphs,
     ClusterAntiAffinity,
+    ClusterReplicaLagTimeoutMs,
+    ClusterReplicaMaxLagRecords,
+    ClusterReplicaMaxLagBytes,
+    ClusterReplicaMaxLagMs,
+    ClusterReplicaMaxRetainedBytes,
     ClusterInternalTls,
     ClusterInternalCaFile,
     ClusterInternalCertFile,
@@ -106,7 +111,7 @@ enum Setting {
 }
 
 impl Setting {
-    const ALL: [Self; 67] = [
+    const ALL: [Self; 72] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -165,6 +170,11 @@ impl Setting {
         Self::ClusterCutoverTimeoutMs,
         Self::ClusterTenantMaxGraphs,
         Self::ClusterAntiAffinity,
+        Self::ClusterReplicaLagTimeoutMs,
+        Self::ClusterReplicaMaxLagRecords,
+        Self::ClusterReplicaMaxLagBytes,
+        Self::ClusterReplicaMaxLagMs,
+        Self::ClusterReplicaMaxRetainedBytes,
         Self::ClusterInternalTls,
         Self::ClusterInternalCaFile,
         Self::ClusterInternalCertFile,
@@ -236,6 +246,11 @@ impl Setting {
             Self::ClusterCutoverTimeoutMs => "KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS",
             Self::ClusterTenantMaxGraphs => "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
             Self::ClusterAntiAffinity => "KNOTREL_CLUSTER_ANTI_AFFINITY",
+            Self::ClusterReplicaLagTimeoutMs => "KNOTREL_CLUSTER_REPLICA_LAG_TIMEOUT_MS",
+            Self::ClusterReplicaMaxLagRecords => "KNOTREL_CLUSTER_REPLICA_MAX_LAG_RECORDS",
+            Self::ClusterReplicaMaxLagBytes => "KNOTREL_CLUSTER_REPLICA_MAX_LAG_BYTES",
+            Self::ClusterReplicaMaxLagMs => "KNOTREL_CLUSTER_REPLICA_MAX_LAG_MS",
+            Self::ClusterReplicaMaxRetainedBytes => "KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES",
             Self::ClusterInternalTls => "KNOTREL_CLUSTER_INTERNAL_TLS",
             Self::ClusterInternalCaFile => "KNOTREL_CLUSTER_INTERNAL_CA_FILE",
             Self::ClusterInternalCertFile => "KNOTREL_CLUSTER_INTERNAL_CERT_FILE",
@@ -2479,6 +2494,59 @@ impl AntiAffinity {
     }
 }
 
+/// How far the replicas of a graph may fall behind its leader (experimental,
+/// new in 1.9, [ADR 0039] decision 6 and [ADR 0041] decision 6). The defaults
+/// are initial values.
+///
+/// ```
+/// use knotrel_server::{ClusterSettings, ReplicationLimits};
+///
+/// let limits = ReplicationLimits {
+///     max_lag_records: 1_000,
+///     ..ReplicationLimits::default()
+/// };
+/// let cluster = ClusterSettings::new("n1", "https://n1.example", "10.0.0.1:7000".parse()?)?
+///     .with_replication_limits(limits)?;
+/// assert_eq!(cluster.replication_limits().max_lag_records, 1_000);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// [ADR 0039]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0039-replication-acknowledgement-levels.md
+/// [ADR 0041]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0041-replica-lifecycle-and-placement.md
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicationLimits {
+    /// `KNOTREL_CLUSTER_REPLICA_LAG_TIMEOUT_MS`: how long a member of the
+    /// in-sync set may go without the leader's whole log before it is removed
+    /// from the set. 2 s to 60 s; 5 s by default.
+    pub lag_timeout: Duration,
+    /// `KNOTREL_CLUSTER_REPLICA_MAX_LAG_RECORDS`: at level `leader`, how many
+    /// records may be on no replica before writes are refused. At least 1;
+    /// 10 000 by default.
+    pub max_lag_records: u64,
+    /// `KNOTREL_CLUSTER_REPLICA_MAX_LAG_BYTES`: the same for the bytes of
+    /// those records in the log. At least 1; 64 MiB by default.
+    pub max_lag_bytes: u64,
+    /// `KNOTREL_CLUSTER_REPLICA_MAX_LAG_MS`: the same for the time since the
+    /// oldest of those records was synced. 1 ms to 1 h; 5 s by default.
+    pub max_lag: Duration,
+    /// `KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES`: how much of its log the
+    /// leader keeps for a replica that is behind. Past it, the replica may
+    /// have to copy the graph again. At least 1 MiB; 1 GiB by default.
+    pub max_retained_bytes: u64,
+}
+
+impl Default for ReplicationLimits {
+    fn default() -> Self {
+        Self {
+            lag_timeout: Duration::from_secs(5),
+            max_lag_records: 10_000,
+            max_lag_bytes: 64 << 20,
+            max_lag: Duration::from_secs(5),
+            max_retained_bytes: 1 << 30,
+        }
+    }
+}
+
 /// How a cluster node authenticates to etcd (`KNOTREL_CLUSTER_ETCD_AUTH`,
 /// experimental, new in 1.8, [ADR 0035]). The node's etcd user is its node
 /// identifier, and its password is read from
@@ -2613,6 +2681,7 @@ pub struct ClusterSettings {
     cutover_timeout: Duration,
     tenant_max_graphs: Option<u64>,
     anti_affinity: AntiAffinity,
+    replication_limits: ReplicationLimits,
     /// `KNOTREL_CLUSTER_INTERNAL_TLS` and, with `mutual`, its files.
     internal_tls: InternalTlsMode,
     internal_tls_files: Option<crate::internal::tls::TlsFiles>,
@@ -2703,6 +2772,7 @@ impl ClusterSettings {
             cutover_timeout: Self::DEFAULT_CUTOVER_TIMEOUT,
             tenant_max_graphs: None,
             anti_affinity: AntiAffinity::None,
+            replication_limits: ReplicationLimits::default(),
             internal_tls: InternalTlsMode::Off,
             internal_tls_files: None,
             backup_discovery: false,
@@ -3005,6 +3075,67 @@ impl ClusterSettings {
         self.anti_affinity
     }
 
+    /// Sets how far the replicas of the graphs that this node leads may fall
+    /// behind (experimental, new in 1.9).
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming the setting of a value out of its range (see
+    /// [`ReplicationLimits`]).
+    pub fn with_replication_limits(
+        mut self,
+        limits: ReplicationLimits,
+    ) -> Result<Self, ConfigError> {
+        let millis = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        for (setting, value, min, max) in [
+            (
+                Setting::ClusterReplicaLagTimeoutMs,
+                millis(limits.lag_timeout),
+                2_000,
+                60_000,
+            ),
+            (
+                Setting::ClusterReplicaMaxLagRecords,
+                limits.max_lag_records,
+                1,
+                u64::MAX,
+            ),
+            (
+                Setting::ClusterReplicaMaxLagBytes,
+                limits.max_lag_bytes,
+                1,
+                u64::MAX,
+            ),
+            (
+                Setting::ClusterReplicaMaxLagMs,
+                millis(limits.max_lag),
+                1,
+                3_600_000,
+            ),
+            (
+                Setting::ClusterReplicaMaxRetainedBytes,
+                limits.max_retained_bytes,
+                1 << 20,
+                u64::MAX,
+            ),
+        ] {
+            if value < min {
+                return Err(ConfigError(format!("{setting} must be at least {min}")));
+            }
+            if value > max {
+                return Err(ConfigError(format!("{setting} must be at most {max}")));
+            }
+        }
+        self.replication_limits = limits;
+        Ok(self)
+    }
+
+    /// How far the replicas of the graphs that this node leads may fall
+    /// behind.
+    pub fn replication_limits(&self) -> ReplicationLimits {
+        self.replication_limits
+    }
+
     /// Sets how this node authenticates to etcd (`KNOTREL_CLUSTER_ETCD_AUTH`,
     /// default [`EtcdAuthMode::None`], and
     /// `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE`, [ADR 0035]). With
@@ -3234,7 +3365,7 @@ fn cluster_settings(
     settings: &BTreeMap<Setting, String>,
     address: SocketAddr,
 ) -> Result<Option<ClusterSettings>, ConfigError> {
-    const DEPENDENT: [Setting; 19] = [
+    const DEPENDENT: [Setting; 24] = [
         Setting::ClusterNodeId,
         Setting::ClusterAdvertiseUrl,
         Setting::ClusterInternalListen,
@@ -3250,6 +3381,11 @@ fn cluster_settings(
         Setting::ClusterCutoverTimeoutMs,
         Setting::ClusterTenantMaxGraphs,
         Setting::ClusterAntiAffinity,
+        Setting::ClusterReplicaLagTimeoutMs,
+        Setting::ClusterReplicaMaxLagRecords,
+        Setting::ClusterReplicaMaxLagBytes,
+        Setting::ClusterReplicaMaxLagMs,
+        Setting::ClusterReplicaMaxRetainedBytes,
         Setting::ClusterInternalTls,
         Setting::ClusterInternalCaFile,
         Setting::ClusterInternalCertFile,
@@ -3375,7 +3511,44 @@ fn cluster_settings(
         })?),
         None => cluster,
     };
-    Ok(Some(cluster))
+    let limits = replication_limits(settings)?;
+    Ok(Some(cluster.with_replication_limits(limits)?))
+}
+
+/// The `KNOTREL_CLUSTER_REPLICA_*` settings, checked by
+/// [`ClusterSettings::with_replication_limits`].
+fn replication_limits(
+    settings: &BTreeMap<Setting, String>,
+) -> Result<ReplicationLimits, ConfigError> {
+    let set = |setting: Setting, target: &mut u64| -> Result<(), ConfigError> {
+        if let Some(value) = settings.get(&setting) {
+            *target = u64::try_from(parse_decimal(setting, value)?).unwrap_or(u64::MAX);
+        }
+        Ok(())
+    };
+    let set_time = |setting: Setting, target: &mut Duration| -> Result<(), ConfigError> {
+        if let Some(value) = settings.get(&setting) {
+            let millis = u64::try_from(parse_decimal(setting, value)?).unwrap_or(u64::MAX);
+            *target = Duration::from_millis(millis);
+        }
+        Ok(())
+    };
+    let mut limits = ReplicationLimits::default();
+    set_time(Setting::ClusterReplicaLagTimeoutMs, &mut limits.lag_timeout)?;
+    set(
+        Setting::ClusterReplicaMaxLagRecords,
+        &mut limits.max_lag_records,
+    )?;
+    set(
+        Setting::ClusterReplicaMaxLagBytes,
+        &mut limits.max_lag_bytes,
+    )?;
+    set_time(Setting::ClusterReplicaMaxLagMs, &mut limits.max_lag)?;
+    set(
+        Setting::ClusterReplicaMaxRetainedBytes,
+        &mut limits.max_retained_bytes,
+    )?;
+    Ok(limits)
 }
 
 /// Applies `KNOTREL_CLUSTER_INTERNAL_TLS` and its files to `cluster`: the
@@ -3648,6 +3821,11 @@ pub(crate) mod tests {
                 "KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS",
                 "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
                 "KNOTREL_CLUSTER_ANTI_AFFINITY",
+                "KNOTREL_CLUSTER_REPLICA_LAG_TIMEOUT_MS",
+                "KNOTREL_CLUSTER_REPLICA_MAX_LAG_RECORDS",
+                "KNOTREL_CLUSTER_REPLICA_MAX_LAG_BYTES",
+                "KNOTREL_CLUSTER_REPLICA_MAX_LAG_MS",
+                "KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES",
                 "KNOTREL_CLUSTER_INTERNAL_TLS",
                 "KNOTREL_CLUSTER_INTERNAL_CA_FILE",
                 "KNOTREL_CLUSTER_INTERNAL_CERT_FILE",
@@ -5225,6 +5403,11 @@ pub(crate) mod tests {
         pairs.push(("KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS", "250"));
         pairs.push(("KNOTREL_CLUSTER_TENANT_MAX_GRAPHS", "500"));
         pairs.push(("KNOTREL_CLUSTER_ANTI_AFFINITY", "tenant"));
+        pairs.push(("KNOTREL_CLUSTER_REPLICA_LAG_TIMEOUT_MS", "2000"));
+        pairs.push(("KNOTREL_CLUSTER_REPLICA_MAX_LAG_RECORDS", "7"));
+        pairs.push(("KNOTREL_CLUSTER_REPLICA_MAX_LAG_BYTES", "8"));
+        pairs.push(("KNOTREL_CLUSTER_REPLICA_MAX_LAG_MS", "9"));
+        pairs.push(("KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES", "1048576"));
         pairs.push((
             "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL",
             "http://10.0.0.9:7000/",
@@ -5259,7 +5442,39 @@ pub(crate) mod tests {
         assert_eq!(cluster.anti_affinity(), AntiAffinity::Tenant);
         assert_eq!(cluster.anti_affinity().as_str(), "tenant");
         assert_eq!(AntiAffinity::None.as_str(), "none");
+        let limits = ReplicationLimits {
+            lag_timeout: Duration::from_secs(2),
+            max_lag_records: 7,
+            max_lag_bytes: 8,
+            max_lag: Duration::from_millis(9),
+            max_retained_bytes: 1 << 20,
+        };
+        assert_eq!(cluster.replication_limits(), limits);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replica_limits_out_of_range_are_refused() {
+        for (name, value, range) in [
+            ("LAG_TIMEOUT_MS", "1999", "at least 2000"),
+            ("LAG_TIMEOUT_MS", "60001", "at most 60000"),
+            ("MAX_LAG_RECORDS", "0", "at least 1"),
+            ("MAX_LAG_BYTES", "0", "at least 1"),
+            ("MAX_LAG_MS", "0", "at least 1"),
+            ("MAX_LAG_MS", "3600001", "at most 3600000"),
+            ("MAX_RETAINED_BYTES", "1048575", "at least 1048576"),
+        ] {
+            let name = format!("KNOTREL_CLUSTER_REPLICA_{name}");
+            let mut pairs = cluster_variables();
+            pairs.push((&name, value));
+            let (config, dir) = load_cluster("cluster-replica-limits", &pairs);
+            let message = config.unwrap_err().to_string();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                message.contains(&name) && message.contains(range),
+                "{message}"
+            );
+        }
     }
 
     #[test]

@@ -3,35 +3,25 @@
 //! refused while it is at a limit.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use knotrel_storage::wal::{CommitPosition, LogStore, SegmentInfo, WalError};
 
-/// The limits of what no replica has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LagLimits {
-    pub(crate) records: u64,
-    pub(crate) bytes: u64,
-    /// Since the oldest record that no replica has was synced.
-    pub(crate) time: Duration,
-}
-
-impl Default for LagLimits {
-    /// Initial values, to be checked in the qualification of #190.
-    fn default() -> Self {
-        Self {
-            records: 10_000,
-            bytes: 64 << 20,
-            time: Duration::from_secs(5),
-        }
-    }
-}
+use crate::ReplicationLimits;
 
 /// Records and their bytes in the log, counted from the start of the epoch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Written {
     records: u64,
     bytes: u64,
+}
+
+/// The bytes of `log` that a hold at `position` can keep from being removed.
+/// The newest segment does not count: it is never removed.
+pub(super) fn retained(log: &dyn LogStore, position: CommitPosition) -> u64 {
+    let segments = log.segments_from(position).unwrap_or_default();
+    let older = segments.iter().filter(|segment| !segment.active);
+    older.map(|segment| segment.size_bytes).sum()
 }
 
 /// One synced group of records that no replica is known to have.
@@ -49,7 +39,7 @@ struct Group {
 /// group, so the lag is never understated.
 #[derive(Debug)]
 pub(super) struct Lag {
-    limits: LagLimits,
+    limits: ReplicationLimits,
     /// The newest segment at the last count, whose size was counted.
     counted: Option<SegmentInfo>,
     end: CommitPosition,
@@ -66,7 +56,7 @@ impl Lag {
     /// # Errors
     ///
     /// Those of [`LogStore::segments_from`].
-    pub(super) fn new(limits: LagLimits, log: &dyn LogStore) -> Result<Self, WalError> {
+    pub(super) fn new(limits: ReplicationLimits, log: &dyn LogStore) -> Result<Self, WalError> {
         let end = log.durable_position();
         let newest = log.segments_from(CommitPosition::ZERO)?.pop();
         Ok(Self {
@@ -118,23 +108,28 @@ impl Lag {
         let Some(oldest) = self.groups.front() else {
             return false;
         };
-        self.written.records - self.held.records >= self.limits.records
-            || self.written.bytes - self.held.bytes >= self.limits.bytes
-            || now.saturating_duration_since(oldest.synced) >= self.limits.time
+        self.written.records - self.held.records >= self.limits.max_lag_records
+            || self.written.bytes - self.held.bytes >= self.limits.max_lag_bytes
+            || now.saturating_duration_since(oldest.synced) >= self.limits.max_lag
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use knotrel_storage::wal::{LogRecord, MemoryLogStore};
 
     use super::*;
 
-    const NEVER: LagLimits = LagLimits {
-        records: u64::MAX,
-        bytes: u64::MAX,
-        time: Duration::MAX,
-    };
+    fn never() -> ReplicationLimits {
+        ReplicationLimits {
+            max_lag_records: u64::MAX,
+            max_lag_bytes: u64::MAX,
+            max_lag: Duration::MAX,
+            ..ReplicationLimits::default()
+        }
+    }
 
     /// Appends records up to `end` and syncs them as one group.
     fn write(log: &dyn LogStore, end: u64) {
@@ -162,9 +157,9 @@ mod tests {
     fn records_and_bytes_count_from_the_most_advanced_replica() {
         let log = log_with(3);
         let now = Instant::now();
-        let limits = LagLimits {
-            records: 4,
-            ..NEVER
+        let limits = ReplicationLimits {
+            max_lag_records: 4,
+            ..never()
         };
         let mut lag = Lag::new(limits, &log).unwrap();
         assert!(!lag.at_limit(now), "the earlier records do not count");
@@ -182,13 +177,13 @@ mod tests {
         lag.confirmed(CommitPosition::new(4));
         assert!(!lag.at_limit(now));
 
-        let one = LagLimits {
-            bytes: 100,
-            ..NEVER
+        let one = ReplicationLimits {
+            max_lag_bytes: 100,
+            ..never()
         };
-        let two = LagLimits {
-            bytes: 1000,
-            ..NEVER
+        let two = ReplicationLimits {
+            max_lag_bytes: 1000,
+            ..never()
         };
         for (limits, at_limit) in [(one, true), (two, false)] {
             let mut lag = Lag::new(limits, &log).unwrap();
@@ -203,9 +198,9 @@ mod tests {
         let log = log_with(1);
         let start = Instant::now();
         let after = |ms| start + Duration::from_millis(ms);
-        let limits = LagLimits {
-            time: Duration::from_millis(50),
-            ..NEVER
+        let limits = ReplicationLimits {
+            max_lag: Duration::from_millis(50),
+            ..never()
         };
         let mut lag = Lag::new(limits, &log).unwrap();
         assert!(!lag.at_limit(after(500)), "nothing is missing");
@@ -228,9 +223,9 @@ mod tests {
         let log = log_with(1);
         let now = Instant::now();
         let mut lag = Lag::new(
-            LagLimits {
-                records: 2,
-                ..NEVER
+            ReplicationLimits {
+                max_lag_records: 2,
+                ..never()
             },
             &log,
         )
@@ -240,5 +235,14 @@ mod tests {
             lag.synced(&log, now).unwrap();
         }
         assert!(!lag.at_limit(now));
+    }
+
+    /// Segments hold three records here, and the newest is always kept.
+    #[test]
+    fn a_hold_keeps_the_older_segments_after_its_position() {
+        let log = log_with(8);
+        let at = |position| retained(&log, CommitPosition::new(position));
+        assert!(at(0) > at(4) && at(4) > 0);
+        assert_eq!(at(7), 0);
     }
 }

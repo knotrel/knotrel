@@ -562,6 +562,7 @@ struct Inner {
     tenant_max_graphs: Option<u64>,
     /// `KNOTREL_CLUSTER_ANTI_AFFINITY`, applied by each placement.
     anti_affinity: crate::AntiAffinity,
+    replication_limits: crate::ReplicationLimits,
     runtime: Runtime<GraphState>,
     /// The lease and claims, shared with the runtime's fencing. Kept apart
     /// from the node so the runtime never holds the node (and through it
@@ -752,6 +753,7 @@ impl ClusterNode {
                 cutover: settings.cutover_timeout(),
                 tenant_max_graphs: settings.tenant_max_graphs(),
                 anti_affinity: settings.anti_affinity(),
+                replication_limits: settings.replication_limits(),
                 runtime,
                 state: Arc::new(Ownerships {
                     lease: Mutex::new(LeaseState::None),
@@ -1366,6 +1368,11 @@ impl ClusterNode {
     /// The current instant on the lease clock.
     pub(crate) fn now(&self) -> Instant {
         self.inner.link.clock.now()
+    }
+
+    /// How far the replicas of the graphs this node leads may fall behind.
+    pub(crate) fn replication_limits(&self) -> &crate::ReplicationLimits {
+        &self.inner.replication_limits
     }
 
     /// The replicated graphs this node leads (ADR 0056).

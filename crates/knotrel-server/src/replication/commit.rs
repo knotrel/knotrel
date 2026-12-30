@@ -13,10 +13,11 @@ use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 
 use super::CopyId;
-use super::lag::{Lag, LagLimits};
+use super::lag::Lag;
 #[cfg(test)]
 use super::leader::ChangeRefused;
 use super::leader::{Change, Fetch, FetchDecision, InSyncSet, Leader, StillMember};
+use crate::ReplicationLimits;
 
 /// How often a waiting commit checks the claim and refuses the writes queued
 /// behind it. A confirmation wakes it at once.
@@ -107,7 +108,7 @@ impl Commits {
     /// The log cannot be read.
     pub(super) fn limited(
         mut self,
-        limits: LagLimits,
+        limits: ReplicationLimits,
         log: Arc<dyn LogStore>,
     ) -> Result<Self, WalError> {
         let lag = Mutex::new(Lag::new(limits, log.as_ref())?);

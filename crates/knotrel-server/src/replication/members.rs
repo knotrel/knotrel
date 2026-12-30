@@ -24,15 +24,10 @@ use knotrel_runtime::CommitGate as _;
 
 use super::AckLevel;
 use super::commit::Commits;
-use super::lag::LagLimits;
 use super::leader::{Change, InSyncSet, Leader};
 use super::serve::{Led, leads};
 use crate::cluster::ClusterNode;
 use crate::service::{GraphState, Service, WeakService};
-
-/// How long a member may go without confirming the leader's log before it is
-/// removed from the in-sync set (ADR 0041 decision 6).
-const LAG: Duration = Duration::from_secs(5);
 
 /// How often the members of a graph are checked.
 const EVERY: Duration = Duration::from_millis(200);
@@ -61,19 +56,19 @@ pub(crate) fn start(service: &Service) {
         return;
     }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(run(service.downgrade(), LAG));
+        handle.spawn(run(service.downgrade()));
     }
 }
 
-/// Leads each graph that this node claimed; `lag` as [`LAG`].
-pub(super) async fn run(service: WeakService, lag: Duration) {
+/// Leads each graph that this node claimed.
+async fn run(service: WeakService) {
     loop {
         let Some(service) = service.upgrade() else {
             return;
         };
         let cluster = service.cluster().expect("only a cluster has replicas");
         for (graph, epoch) in cluster.leading().to_lead() {
-            match lead_claimed(&service, cluster, &graph, epoch, lag).await {
+            match lead_claimed(&service, cluster, &graph, epoch).await {
                 Ok(()) => cluster.leading().settled(&graph, epoch),
                 Err(reason) => {
                     if cluster.leading().failed(&graph, epoch) {
@@ -99,7 +94,6 @@ async fn lead_claimed(
     cluster: &ClusterNode,
     graph: &GraphId,
     epoch: Epoch,
-    lag: Duration,
 ) -> Result<(), String> {
     let entry = cluster.entry(graph.clone()).await;
     let entry = entry.map_err(|error| error.to_string())?;
@@ -113,7 +107,7 @@ async fn lead_claimed(
         // A later claim is on its way.
         return Ok(());
     }
-    lead(service, cluster, &entry, Start::Claimed, lag).await
+    lead(service, cluster, &entry, Start::Claimed).await
 }
 
 /// Commits the graph of `entry` through its replicas from now on, and starts
@@ -127,7 +121,6 @@ pub(crate) async fn lead(
     cluster: &ClusterNode,
     entry: &Versioned<CatalogEntry>,
     start: Start,
-    lag: Duration,
 ) -> Result<(), String> {
     let graph = entry.value.graph.clone();
     let Some(set) = entry.value.replica_set.clone() else {
@@ -142,6 +135,7 @@ pub(crate) async fn lead(
     let before = cluster.leading().remove(&graph);
     let (node, epoch) = (cluster.node_id().clone(), entry.value.epoch);
     let in_sync = in_sync(entry);
+    let limits = *cluster.replication_limits();
     let attached = handle.clone();
     let made = tokio::task::spawn_blocking(move || {
         attached.write_withheld(Instant::now() + LOAD, |state: &mut GraphState| {
@@ -161,9 +155,7 @@ pub(crate) async fn lead(
             let commits = Commits::new(epoch, leader, synced);
             let commits = Arc::new(match set.ack {
                 ReplicaAck::InSync { .. } => commits,
-                ReplicaAck::Leader => commits
-                    .limited(LagLimits::default(), Arc::clone(&stores.0))
-                    .ok()?,
+                ReplicaAck::Leader => commits.limited(limits, Arc::clone(&stores.0)).ok()?,
             });
             log.replicate_through(Some(Arc::clone(&commits) as _));
             Some((commits, stores, set))
@@ -173,7 +165,7 @@ pub(crate) async fn lead(
     let (commits, stores, set) = made
         .map_err(|_| "the graph failed or cannot be loaded")?
         .ok_or("the graph is not durable, or its stores cannot be read")?;
-    let led = Arc::new(Led::new(commits, handle, stores));
+    let led = Arc::new(Led::new(commits, handle, stores, limits.max_retained_bytes));
     let replicas = Arc::clone(&led);
     let nodes = set.replicas;
     tokio::task::spawn_blocking(move || replicas.set_replicas(nodes))
@@ -187,7 +179,7 @@ pub(crate) async fn lead(
         in_doubt = led.commits().in_doubt(),
         "leading a replicated graph"
     );
-    tokio::spawn(keep(service.downgrade(), graph, led, set.ack, lag));
+    tokio::spawn(keep(service.downgrade(), graph, led, set.ack));
     Ok(())
 }
 
@@ -210,12 +202,13 @@ fn in_sync(entry: &Versioned<CatalogEntry>) -> InSyncSet {
 }
 
 /// Changes the in-sync set of `graph` while this node leads it through `led`.
-async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaAck, lag: Duration) {
+async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaAck) {
     let mut failing = false;
     let mut draining: Option<Instant> = None;
     while let Some(service) = service.upgrade() {
         let cluster = service.cluster().expect("only a cluster has replicas");
         let leading = cluster.leading();
+        let lag = cluster.replication_limits().lag_timeout;
         if !leading.leads_through(&graph, &led) {
             return;
         }
@@ -247,6 +240,8 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaA
             }
         }
         leading.serve(&graph, &led);
+        let limited = Arc::clone(&led);
+        let _ = tokio::task::spawn_blocking(move || limited.limit_retained()).await;
         // A write that no replica can confirm must not hold up a shutdown.
         if service.is_draining()
             && !commits.accepts_writes()
