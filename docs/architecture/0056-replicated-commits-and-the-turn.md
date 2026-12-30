@@ -309,7 +309,12 @@ step 4:
   lease does not count, because it refused the fetches itself.
 - **When a replica joins.** It must have caught up within the same 5 s, not
   only have confirmed the commit position. Otherwise a node that is down would
-  be added again whenever the log does not grow.
+  be added again whenever the log does not grow. At level `leader` having caught
+  up is enough (corrected on 2026-12-31): everything the leader syncs is
+  committed at once, so under constant writes a replica never has confirmed the
+  commit position when the leader looks, and it joined only by chance. No commit
+  counts on a member at that level, and a promotion asks for consent to lose
+  writes in any case.
 - **From the claim to the first answer.** A graph with replicas is withheld
   before its owner claims it, and answers 503 `replication_unavailable` until
   its commits go through the replicas and its whole log is committed. After a
