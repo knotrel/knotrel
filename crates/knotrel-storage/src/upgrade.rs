@@ -385,6 +385,7 @@ const fn code(format: Format) -> u8 {
         Format::BackupManifest => 5,
         Format::UpgradeMarker => 6,
         Format::MigrationMark => 7,
+        Format::ReplicaMark => 8,
     }
 }
 

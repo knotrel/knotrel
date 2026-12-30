@@ -263,6 +263,22 @@ Added on 2026-12-30 with the first half of step 4, the replicated commit:
 - **Epochs after replication ends.** New records go on carrying the newest
   epoch in the log.
 
+Added on 2026-12-30 with the copy of a replica, the second part of step 4:
+
+- **The mark of a replica copy is a file, not a catalog field.** ADR 0041
+  decision 3 marks the copy in the local catalog, with a new catalog format
+  version. Instead, the copy has a directory of its own with a `REPLICA` mark,
+  as a migration copy has. The local catalog does not list it, so no release
+  can load it as a graph, and no format upgrade is needed. The mark holds the
+  graph and the copy's identifier. The epoch and the leader are read from the
+  cluster catalog, because a stored value could be out of date.
+- **The leader sends the epoch at the checkpoint with it.** The new copy's log
+  is empty, and without that epoch it would have nothing in common with the
+  leader's log.
+- **A replica takes its own checkpoints,** at the position it has applied. They
+  hold committed records only, so they are also what a restarted replica knows
+  to be committed.
+
 ## Alternatives considered
 
 - **Keep the write lock until the replicas confirm,** as accepted. Every query

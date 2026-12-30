@@ -40,7 +40,7 @@ async fn replicated(engine: EngineConfig, members: &[&str]) -> Replicated {
     }
 }
 
-async fn done(write: Running) -> ExecutionResult {
+pub(super) async fn done(write: Running) -> ExecutionResult {
     write.await.unwrap().unwrap()
 }
 

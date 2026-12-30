@@ -201,6 +201,18 @@ impl Commits {
             .unwrap();
     }
 
+    /// Lets `node` start the copy `id`.
+    pub(crate) fn start_copy_for_test(&self, node: &str, id: u128) {
+        let node = knotrel_cluster::ClusterNodeId::new(node).unwrap();
+        self.with(|leader| leader.start_copy(&node, super::CopyId(id)))
+            .unwrap();
+    }
+
+    /// Notes that the leader's log is synced up to `end`.
+    pub(crate) fn synced_for_test(&self, end: u64) {
+        self.with(|leader| leader.synced(CommitPosition::new(end)));
+    }
+
     /// The synced and the commit position that a fetch is answered with.
     pub(crate) fn progress_for_test(&self) -> (u64, Option<u64>) {
         let progress = *self.progress().borrow();

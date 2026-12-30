@@ -923,32 +923,53 @@ pub(crate) fn open_stores(
     settings: GraphSettings,
     dedup_capacity: usize,
 ) -> Result<OpenedGraph, String> {
+    open_until(stores, None, settings, dedup_capacity)
+}
+
+/// [`open_stores`] for a replica's copy: only up to what its files show to be
+/// committed ([`knotrel_runtime::recover_committed`]).
+pub(crate) fn open_committed(
+    stores: DurableStores,
+    settings: GraphSettings,
+    dedup_capacity: usize,
+) -> Result<OpenedGraph, String> {
+    open_until(stores, Some(CommitPosition::ZERO), settings, dedup_capacity)
+}
+
+fn open_until(
+    stores: DurableStores,
+    known: Option<CommitPosition>,
+    settings: GraphSettings,
+    dedup_capacity: usize,
+) -> Result<OpenedGraph, String> {
     let graph_id = stores.graph_id.clone();
-    let recovered = knotrel_runtime::recover(
-        stores,
-        |image, position| {
-            let graph = match image {
-                None => ServiceGraph::empty(
-                    settings.engine,
-                    settings.limits,
-                    settings.lifecycle,
-                    settings.inspection,
-                ),
-                Some(image) => {
-                    check_checkpoint(image, settings)?;
-                    crate::snapshot::build_graph(image, settings)?
-                }
-            };
-            let mut sync = GraphSync::new(dedup_capacity);
-            sync.restore_version(StateVersion::from(position.get()));
-            Ok((graph, sync, position))
-        },
-        |(graph, sync, position), record| {
-            let reached = replay(graph, sync, *position, record)?;
-            *position = reached;
-            Ok(reached)
-        },
-    )
+    let build = |image: Option<&LogicalImage>, position: CommitPosition| {
+        let graph = match image {
+            None => ServiceGraph::empty(
+                settings.engine,
+                settings.limits,
+                settings.lifecycle,
+                settings.inspection,
+            ),
+            Some(image) => {
+                check_checkpoint(image, settings)?;
+                crate::snapshot::build_graph(image, settings)?
+            }
+        };
+        let mut sync = GraphSync::new(dedup_capacity);
+        sync.restore_version(StateVersion::from(position.get()));
+        Ok((graph, sync, position))
+    };
+    let replay = |(graph, sync, position): &mut (ServiceGraph, GraphSync, CommitPosition),
+                  record: &LogRecord| {
+        let reached = replay(graph, sync, *position, record)?;
+        *position = reached;
+        Ok(reached)
+    };
+    let recovered = match known {
+        None => knotrel_runtime::recover(stores, build, replay),
+        Some(known) => knotrel_runtime::recover_committed(stores, known, build, replay),
+    }
     .map_err(|error| format!("cannot recover graph {graph_id}: {error}"))?;
     let Recovered {
         state, log, report, ..

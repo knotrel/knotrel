@@ -6959,6 +6959,7 @@ experimental impl core::fmt::Debug for knotrel_storage::backup::BackupStorage
 experimental impl core::fmt::Debug for knotrel_storage::backup::CopyReport
 experimental impl core::fmt::Debug for knotrel_storage::backup::FoundBackup
 experimental impl core::fmt::Debug for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::fmt::Debug for knotrel_storage::transfer::ReplicaCopy
 experimental impl core::fmt::Debug for knotrel_storage::wal::EpochHistory
 experimental impl core::fmt::Debug for knotrel_storage::wal::EpochRun
 experimental impl core::fmt::Debug for knotrel_storage::wal::SetAside
@@ -6970,6 +6971,7 @@ internal     impl core::marker::Freeze for knotrel_storage::backup::BackupStorag
 internal     impl core::marker::Freeze for knotrel_storage::backup::CopyReport
 internal     impl core::marker::Freeze for knotrel_storage::backup::FoundBackup
 internal impl core::marker::Freeze for knotrel_storage::catalog::OwnershipStamp
+internal     impl core::marker::Freeze for knotrel_storage::transfer::ReplicaCopy
 internal     impl core::marker::Freeze for knotrel_storage::wal::EpochHistory
 internal     impl core::marker::Freeze for knotrel_storage::wal::EpochRun
 internal     impl core::marker::Freeze for knotrel_storage::wal::SetAside
@@ -6978,6 +6980,7 @@ experimental impl core::marker::Send for knotrel_storage::backup::BackupStorage
 experimental impl core::marker::Send for knotrel_storage::backup::CopyReport
 experimental impl core::marker::Send for knotrel_storage::backup::FoundBackup
 experimental impl core::marker::Send for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::marker::Send for knotrel_storage::transfer::ReplicaCopy
 experimental impl core::marker::Send for knotrel_storage::wal::EpochHistory
 experimental impl core::marker::Send for knotrel_storage::wal::EpochRun
 experimental impl core::marker::Send for knotrel_storage::wal::SetAside
@@ -6992,6 +6995,7 @@ experimental impl core::marker::Sync for knotrel_storage::backup::BackupStorage
 experimental impl core::marker::Sync for knotrel_storage::backup::CopyReport
 experimental impl core::marker::Sync for knotrel_storage::backup::FoundBackup
 experimental impl core::marker::Sync for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::marker::Sync for knotrel_storage::transfer::ReplicaCopy
 experimental impl core::marker::Sync for knotrel_storage::wal::EpochHistory
 experimental impl core::marker::Sync for knotrel_storage::wal::EpochRun
 experimental impl core::marker::Sync for knotrel_storage::wal::SetAside
@@ -7000,6 +7004,7 @@ experimental impl core::marker::Unpin for knotrel_storage::backup::BackupStorage
 experimental impl core::marker::Unpin for knotrel_storage::backup::CopyReport
 experimental impl core::marker::Unpin for knotrel_storage::backup::FoundBackup
 experimental impl core::marker::Unpin for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::marker::Unpin for knotrel_storage::transfer::ReplicaCopy
 experimental impl core::marker::Unpin for knotrel_storage::wal::EpochHistory
 experimental impl core::marker::Unpin for knotrel_storage::wal::EpochRun
 experimental impl core::marker::Unpin for knotrel_storage::wal::SetAside
@@ -7008,6 +7013,7 @@ internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupS
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::CopyReport
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::FoundBackup
 internal impl core::marker::UnsafeUnpin for knotrel_storage::catalog::OwnershipStamp
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::transfer::ReplicaCopy
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::EpochHistory
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::EpochRun
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::SetAside
@@ -7016,6 +7022,7 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::b
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::CopyReport
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::FoundBackup
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::ReplicaCopy
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::EpochHistory
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::EpochRun
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::SetAside
@@ -7024,6 +7031,7 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::back
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::CopyReport
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::FoundBackup
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::ReplicaCopy
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::EpochHistory
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::EpochRun
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::SetAside
@@ -7062,6 +7070,19 @@ experimental knotrel_storage::catalog::OwnershipStamp
 experimental knotrel_storage::catalog::OwnershipStamp::epoch
 experimental knotrel_storage::catalog::OwnershipStamp::node
 experimental knotrel_storage::catalog::OwnershipStamp::validate
+experimental knotrel_storage::formats::Format::ReplicaMark
+experimental knotrel_storage::transfer::REPLICA_MARK_FILE
+experimental knotrel_storage::transfer::REPLICA_MARK_FORMAT_VERSION
+experimental knotrel_storage::transfer::ReplicaCopy
+experimental knotrel_storage::transfer::ReplicaCopy::checkpoints
+experimental knotrel_storage::transfer::ReplicaCopy::copy_id
+experimental knotrel_storage::transfer::ReplicaCopy::end
+experimental knotrel_storage::transfer::ReplicaCopy::log
+experimental knotrel_storage::transfer::ReplicaCopy::open
+experimental knotrel_storage::transfer::ReplicaCopy::receive
+experimental knotrel_storage::transfer::ReplicaCopy::receive_records
+experimental knotrel_storage::transfer::ReplicaCopy::set_aside_after
+experimental knotrel_storage::transfer::delete_replica_copy
 experimental knotrel_storage::upgrade::UpgradeOptions::cluster
 experimental knotrel_storage::wal::EPOCH_SEGMENT_FORMAT_VERSION
 experimental knotrel_storage::wal::EpochHistory
@@ -7156,6 +7177,7 @@ experimental knotrel_runtime::Wait
 experimental knotrel_runtime::Wait::Blocked
 experimental knotrel_runtime::Wait::Confirming
 experimental knotrel_runtime::Waiting
+experimental knotrel_runtime::recover_committed
 experimental knotrel_storage::wal::IdempotencyWindow::insert_bound_after
 experimental knotrel_storage::wal::LocalLogStore::set_aside_after
 experimental knotrel_storage::wal::LocalLogStore::set_base_epoch
