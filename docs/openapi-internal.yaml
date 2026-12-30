@@ -577,6 +577,127 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /internal/v1/replicas/{graph_id}/fetch:
+    post:
+      operationId: fetchReplicaRecords
+      summary: A replica's request for records (new in 1.9)
+      description: |
+        **Only with internal mutual TLS.** No graph can be replicated yet, so every request is
+        refused. The replica confirms that its copy is synced up to `end`, and asks for the
+        records after it ([ADR 0038](architecture/0038-per-graph-replication-protocol.md)
+        decision 4, [ADR 0056](architecture/0056-replicated-commits-and-the-turn.md)). The
+        answer comes as soon as there are records after `end` or a commit position after
+        `commit`, and after one second without either. A replica keeps the connection open and
+        sends one request at a time.
+      parameters:
+        - $ref: '#/components/parameters/GraphId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplicaFetch'
+      responses:
+        '200':
+          description: |
+            One line of JSON, a `ReplicaAnswer`, then the bytes it announces: with `records`, a
+            record chunk in the log segment format, of at most 4 MiB plus one record; nothing
+            with `diverged` and `new_copy`.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: '`invalid_replica_request`: the body cannot be read.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: |
+            `replica_refused`: internal mutual TLS is off, the client certificate does not
+            identify the node that the body names, or that node is not a replica of the graph.
+            Nothing was read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            `not_leading`: this node does not hold the graph's claim in the body's epoch. The
+            replica reads the catalog again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: |
+            `replica_unavailable`: the node registrations, the log or the checkpoint cannot be
+            read now; retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /internal/v1/replicas/{graph_id}/copy:
+    post:
+      operationId: startReplicaCopy
+      summary: A replica's request for a new copy (new in 1.9)
+      description: |
+        **Only with internal mutual TLS.** No graph can be replicated yet, so every request is
+        refused. From now on only the fetches of the copy named here count. The graph's log
+        keeps every record after the checkpoint for this replica.
+      parameters:
+        - $ref: '#/components/parameters/GraphId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplicaCopyRequest'
+      responses:
+        '200':
+          description: |
+            One line of JSON, a `ReplicaAnswer` with `checkpoint`, then the graph's newest
+            checkpoint in the checkpoint file format. Its size is the graph's.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: '`invalid_replica_request`: the body cannot be read.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: |
+            `replica_refused`: internal mutual TLS is off, the client certificate does not
+            identify the node that the body names, or that node is not a replica of the graph.
+            Nothing was read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            `not_leading`: this node does not hold the graph's claim in the body's epoch. The
+            replica reads the catalog again.
+            `replica_in_sync`: the node is in the in-sync set, so commits may count on its
+            earlier copy. The leader removes it first; retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: |
+            `replica_unavailable`: the node registrations, the log or the checkpoint cannot be
+            read now; retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 components:
   parameters:
     AskingNode:
@@ -716,6 +837,85 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
   schemas:
+    ReplicaFetch:
+      type: object
+      additionalProperties: false
+      required: [node, epoch, copy, end, epochs, commit]
+      properties:
+        node:
+          type: string
+          description: The asking node, which its certificate must identify.
+        epoch:
+          type: integer
+          format: uint64
+          description: The epoch of the leader, as the replica read it in the catalog.
+        copy:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: The identifier of the replica's copy.
+        end:
+          type: integer
+          format: uint64
+          description: The end of the replica's synced log.
+        epochs:
+          type: array
+          minItems: 1
+          description: |
+            The epochs of the replica's log, oldest first: each with the position before its
+            first record.
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items:
+              type: integer
+              format: uint64
+        commit:
+          type: integer
+          format: uint64
+          description: The commit position that the replica knows.
+    ReplicaCopyRequest:
+      type: object
+      additionalProperties: false
+      required: [node, epoch, copy]
+      properties:
+        node:
+          type: string
+          description: The asking node, which its certificate must identify.
+        epoch:
+          type: integer
+          format: uint64
+          description: The epoch of the leader, as the replica read it in the catalog.
+        copy:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: The identifier of the new copy, chosen at random.
+    ReplicaAnswer:
+      type: object
+      description: The first line of an answer to a replica.
+      required: [answer]
+      properties:
+        answer:
+          type: string
+          enum: [records, diverged, new_copy, checkpoint]
+          description: |
+            `records`: the records after the replica's end follow. `diverged`: the two logs
+            agree only up to `to`. `new_copy`: the replica must ask for a new copy.
+            `checkpoint`: the checkpoint at `position` follows.
+        commit:
+          type: integer
+          format: uint64
+          description: With `records`, the commit position; absent while the leader does not serve.
+        to:
+          type: integer
+          format: uint64
+        position:
+          type: integer
+          format: uint64
+        epoch:
+          type: integer
+          format: uint64
+          description: With `checkpoint`, the epoch of the leader's record that ends at `position`.
     StepWritten:
       type: object
       required: [revision]
@@ -875,3 +1075,8 @@ components:
         - backups_disabled
         - listing_failed
         - listing_refused
+        - invalid_replica_request
+        - replica_refused
+        - replica_unavailable
+        - replica_in_sync
+        - not_leading

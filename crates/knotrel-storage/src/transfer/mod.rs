@@ -171,4 +171,4 @@ pub use mark::{
 pub use replica::{
     REPLICA_MARK_FILE, REPLICA_MARK_FORMAT_VERSION, ReplicaCopy, delete_replica_copy,
 };
-pub use source::{RecordChunk, TransferSource};
+pub use source::{RecordChunk, TransferSource, write_record_chunk};

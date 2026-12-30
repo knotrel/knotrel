@@ -2044,6 +2044,7 @@ experimental knotrel_cluster::InventoryState::Quarantined
 experimental knotrel_cluster::InventoryState::as_str
 experimental knotrel_cluster::MAX_REPLICAS
 experimental knotrel_cluster::MAX_RESERVATIONS_PER_NODE
+experimental knotrel_cluster::MemoryControlPlane::with_layout2
 experimental knotrel_cluster::NewGraph::reservation
 experimental knotrel_cluster::NodeInventory
 experimental knotrel_cluster::NodeInventory::copies
@@ -7083,11 +7084,13 @@ experimental knotrel_storage::transfer::ReplicaCopy::receive
 experimental knotrel_storage::transfer::ReplicaCopy::receive_records
 experimental knotrel_storage::transfer::ReplicaCopy::set_aside_after
 experimental knotrel_storage::transfer::delete_replica_copy
+experimental knotrel_storage::transfer::write_record_chunk
 experimental knotrel_storage::upgrade::UpgradeOptions::cluster
 experimental knotrel_storage::wal::EPOCH_SEGMENT_FORMAT_VERSION
 experimental knotrel_storage::wal::EpochHistory
 experimental knotrel_storage::wal::EpochHistory::agrees_until
 experimental knotrel_storage::wal::EpochHistory::epoch_at
+experimental knotrel_storage::wal::EpochHistory::from_runs
 experimental knotrel_storage::wal::EpochHistory::is_tagged
 experimental knotrel_storage::wal::EpochHistory::last_epoch
 experimental knotrel_storage::wal::EpochHistory::new

@@ -6,7 +6,7 @@ use super::plan_tests::{Running, send, until};
 use super::replicated_tests::done;
 use super::*;
 use crate::replication::commit::Commits;
-use crate::replication::follower::{Followed, Follower};
+use crate::replication::follower::{Failure, Followed, Follower};
 use knotrel_cluster::Epoch;
 use knotrel_storage::transfer::{CopyOptions, ReplicaCopy, TransferSource};
 use knotrel_storage::wal::EpochHistory;
@@ -69,7 +69,7 @@ impl Led {
         Follower::open(copy, Epoch::new(3), settings(self.engine), options, 16).unwrap()
     }
 
-    fn fetch(&self, follower: &mut Follower) -> Result<Followed, String> {
+    fn fetch(&self, follower: &mut Follower) -> Result<Followed, Failure> {
         let epochs: EpochHistory = self.log.epochs();
         follower.fetch_for_test("n2", &self.commits, &self.source, &epochs)
     }
@@ -222,7 +222,7 @@ async fn records_that_were_never_committed_are_not_applied() {
     assert_eq!(led.fetch(&mut replica), Ok(Followed::StartAgain));
     // A later epoch is not this leader's.
     replica.learn_epoch(Epoch::new(4));
-    assert_eq!(led.fetch(&mut replica), Err("stale".into()));
+    assert_eq!(led.fetch(&mut replica), Err(Failure::Retry("stale".into())));
 }
 
 /// A record whose outcome differs from the leader's stops the replica, which
@@ -248,7 +248,9 @@ async fn a_replica_that_gets_another_outcome_stops() {
     let mut replica = led.follow(copy, 0);
     led.commits.synced_for_test(2);
     led.fetch(&mut replica).unwrap();
-    let error = led.fetch(&mut replica).unwrap_err();
+    let Err(Failure::Stop(error)) = led.fetch(&mut replica) else {
+        panic!("the replica goes on");
+    };
     assert!(error.contains("record ending at 2"), "{error}");
     assert_eq!((replica.applied(), replica.copy().end()), (at(1), at(2)));
 }

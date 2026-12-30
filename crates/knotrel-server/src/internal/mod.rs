@@ -30,7 +30,7 @@ pub(crate) mod identity;
 pub(crate) mod server;
 pub(crate) mod tls;
 
-pub(crate) use client::{InternalClient, Peer, TransportError};
+pub(crate) use client::{Channel, InternalClient, Peer, TransportError};
 pub(crate) use identity::Refusal;
 pub(crate) use server::PeerChain;
 pub(crate) use tls::InternalTls;

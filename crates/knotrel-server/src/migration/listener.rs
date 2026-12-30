@@ -331,6 +331,7 @@ pub(crate) fn router(
         tls.clone(),
         service.cluster().cloned(),
     );
+    let replicas = crate::replication::serve::internal_routes(service.clone());
     Router::new()
         .route(OPEN_ROUTE, post(open))
         .route(CHECKPOINT_ROUTE, get(checkpoint))
@@ -349,6 +350,7 @@ pub(crate) fn router(
             begun: Arc::default(),
         })
         .merge(listing)
+        .merge(replicas)
 }
 
 /// Binds the internal listener and serves [`router`] on it, in cluster mode

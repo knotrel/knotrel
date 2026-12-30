@@ -222,71 +222,16 @@ impl TransferSource {
         after: CommitPosition,
         up_to: Option<CommitPosition>,
         max_bytes: u64,
-        mut writer: W,
+        writer: W,
     ) -> Result<RecordChunk, TransferError> {
         let held = self.held_from();
-        let first = self.log.first_position();
-        if after < held || after < first {
+        if after < held {
             return Err(TransferError::Gap {
                 requested: after,
-                available: held.max(first),
+                available: held.max(self.log.first_position()),
             });
         }
-        if up_to.is_some_and(|up_to| up_to < after) {
-            return Err(TransferError::InvalidState(
-                "the chunk would end before it starts",
-            ));
-        }
-        let epochs = self.log.epochs();
-        let tagged = epochs.is_tagged();
-        let header = encode_header(
-            after,
-            &self.graph_id,
-            tagged.then(|| epochs.epoch_at(after)),
-        );
-        writer
-            .write_all(&header)
-            .map_err(|e| TransferError::io(IoOp::Write, &e))?;
-        let mut chunk = RecordChunk {
-            from: after,
-            to: after,
-            records: 0,
-            bytes: header.len() as u64,
-        };
-        let mut write_error = None;
-        let mut stopped = false;
-        let read = self.log.read_from(after, &mut |record| {
-            if up_to.is_some_and(|up_to| record.after > up_to)
-                || (chunk.records > 0 && chunk.bytes >= max_bytes)
-                // The log's first epoch came after the header was written:
-                // the next chunk has it.
-                || (record.epoch > 0 && !tagged)
-            {
-                stopped = true;
-                return Err(WalError::InvalidRecord("end of the chunk".into()));
-            }
-            let frame = encode_record(&record);
-            if let Err(error) = writer.write_all(&frame) {
-                write_error = Some(TransferError::io(IoOp::Write, &error));
-                return Err(WalError::InvalidRecord("the chunk writer failed".into()));
-            }
-            chunk.to = record.after;
-            chunk.records += 1;
-            chunk.bytes += frame.len() as u64;
-            Ok(())
-        });
-        if let Some(error) = write_error {
-            return Err(error);
-        }
-        match read {
-            Ok(_) => {}
-            Err(_) if stopped => {}
-            Err(error) => return Err(error.into()),
-        }
-        writer
-            .flush()
-            .map_err(|e| TransferError::io(IoOp::Write, &e))?;
-        Ok(chunk)
+        write_record_chunk(self.log.as_ref(), after, up_to, max_bytes, writer)
     }
 
     /// Moves the hold forward to `to`, once the destination has stored every
@@ -316,4 +261,82 @@ impl Drop for TransferSource {
         // Placed by this source; a hold never outlives its store anyway.
         let _ = self.log.release_hold(self.hold.0);
     }
+}
+
+/// [`TransferSource::write_records`] from `log` itself, for a caller that
+/// keeps its own truncation holds, such as the leader of a replicated graph.
+///
+/// # Errors
+///
+/// Those of [`TransferSource::write_records`]; [`TransferError::Gap`] if
+/// `after` is before the log's first position.
+pub fn write_record_chunk<W: Write>(
+    log: &dyn LogStore,
+    after: CommitPosition,
+    up_to: Option<CommitPosition>,
+    max_bytes: u64,
+    mut writer: W,
+) -> Result<RecordChunk, TransferError> {
+    let first = log.first_position();
+    if after < first {
+        return Err(TransferError::Gap {
+            requested: after,
+            available: first,
+        });
+    }
+    if up_to.is_some_and(|up_to| up_to < after) {
+        return Err(TransferError::InvalidState(
+            "the chunk would end before it starts",
+        ));
+    }
+    let epochs = log.epochs();
+    let tagged = epochs.is_tagged();
+    let header = encode_header(
+        after,
+        log.graph_id(),
+        tagged.then(|| epochs.epoch_at(after)),
+    );
+    writer
+        .write_all(&header)
+        .map_err(|e| TransferError::io(IoOp::Write, &e))?;
+    let mut chunk = RecordChunk {
+        from: after,
+        to: after,
+        records: 0,
+        bytes: header.len() as u64,
+    };
+    let mut write_error = None;
+    let mut stopped = false;
+    let read = log.read_from(after, &mut |record| {
+        if up_to.is_some_and(|up_to| record.after > up_to)
+            || (chunk.records > 0 && chunk.bytes >= max_bytes)
+            // The log's first epoch came after the header was written:
+            // the next chunk has it.
+            || (record.epoch > 0 && !tagged)
+        {
+            stopped = true;
+            return Err(WalError::InvalidRecord("end of the chunk".into()));
+        }
+        let frame = encode_record(&record);
+        if let Err(error) = writer.write_all(&frame) {
+            write_error = Some(TransferError::io(IoOp::Write, &error));
+            return Err(WalError::InvalidRecord("the chunk writer failed".into()));
+        }
+        chunk.to = record.after;
+        chunk.records += 1;
+        chunk.bytes += frame.len() as u64;
+        Ok(())
+    });
+    if let Some(error) = write_error {
+        return Err(error);
+    }
+    match read {
+        Ok(_) => {}
+        Err(_) if stopped => {}
+        Err(error) => return Err(error.into()),
+    }
+    writer
+        .flush()
+        .map_err(|e| TransferError::io(IoOp::Write, &e))?;
+    Ok(chunk)
 }

@@ -15,13 +15,14 @@ SPEC = yaml.safe_load((ROOT / 'docs/openapi.yaml').read_text())
 # The internal listener of cluster mode (ADR 0029): a separate contract,
 # never part of the client API or the console's generated types.
 INTERNAL_SPEC = yaml.safe_load((ROOT / 'docs/openapi-internal.yaml').read_text())
-# The internal listener's routes: migration transfers and, new in 1.8, the
-# backup listing of cross-node backup discovery.
+# The internal listener's routes: migration transfers, new in 1.8 the backup
+# listing of cross-node backup discovery, and new in 1.9 those of replicas.
 LISTENER = '\n'.join(
     (ROOT / path).read_text()
     for path in [
         'crates/knotrel-server/src/migration/listener.rs',
         'crates/knotrel-server/src/backup/discovery.rs',
+        'crates/knotrel-server/src/replication/serve.rs',
     ]
 )
 API = (ROOT / 'crates/knotrel-server/src/api.rs').read_text()

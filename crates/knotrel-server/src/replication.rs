@@ -20,12 +20,17 @@
 )]
 
 pub(crate) mod commit;
+pub(crate) mod follow;
 pub(crate) mod follower;
 mod leader;
 mod replica;
+pub(crate) mod serve;
+pub(crate) mod wire;
 
 #[cfg(test)]
 mod checker;
+#[cfg(test)]
+mod network_tests;
 #[cfg(test)]
 mod simulation;
 

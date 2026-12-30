@@ -54,6 +54,17 @@ impl EpochHistory {
         }
     }
 
+    /// The history with these runs, as [`runs`](Self::runs) returned them on
+    /// another node; `None` if no log has them.
+    #[must_use]
+    pub fn from_runs(runs: Vec<EpochRun>) -> Option<Self> {
+        let ordered = runs.windows(2).enumerate().all(|(i, pair)| {
+            let moves = pair[0].from < pair[1].from || (i == 0 && pair[0].from == pair[1].from);
+            pair[0].epoch < pair[1].epoch && moves
+        });
+        (!runs.is_empty() && ordered).then_some(Self { runs })
+    }
+
     /// Notes a record that starts at `before` and was written in `epoch`,
     /// which must not be older than [`last_epoch`](Self::last_epoch).
     pub fn record(&mut self, before: CommitPosition, epoch: u64) {
@@ -192,6 +203,31 @@ mod tests {
 
     /// Against every pair of logs with up to 5 records in epochs 0 to 3, and
     /// every pair of first positions.
+    #[test]
+    fn runs_from_another_node_must_be_those_of_a_log() {
+        let run = |epoch, from| EpochRun {
+            epoch,
+            from: CommitPosition::new(from),
+        };
+        for valid in [
+            vec![run(0, 0)],
+            vec![run(1, 4), run(2, 4), run(5, 9)],
+            vec![run(1, 4), run(2, 6)],
+        ] {
+            let history = EpochHistory::from_runs(valid.clone()).unwrap();
+            assert_eq!(history.runs(), valid);
+        }
+        for invalid in [
+            vec![],
+            vec![run(2, 0), run(2, 4)],
+            vec![run(3, 0), run(2, 4)],
+            vec![run(1, 5), run(2, 4)],
+            vec![run(1, 0), run(2, 4), run(3, 4)],
+        ] {
+            assert_eq!(EpochHistory::from_runs(invalid), None);
+        }
+    }
+
     #[test]
     fn agreement_is_exact_for_every_pair_of_histories() {
         let logs = ascending(6, 3);

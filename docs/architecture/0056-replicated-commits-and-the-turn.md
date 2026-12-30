@@ -279,6 +279,26 @@ Added on 2026-12-30 with the copy of a replica, the second part of step 4:
   hold committed records only, so they are also what a restarted replica knows
   to be committed.
 
+Added on 2026-12-30 with the network between the copies, the third part of
+step 4:
+
+- **What a fetch is checked against.** ADR 0038 decision 8 checks every fetch.
+  A fetch also confirms a commit, so its checks read no etcd: the leader knows
+  the replicas, which it alone writes, and its own claim and lease. The
+  registrations that the certificate is checked against are at most one second
+  old. A node removed from `replicas` is refused at once; a node whose
+  registration ended is refused within a second.
+- **A member that lost its copy.** Its request for a new one is refused while
+  it is in the in-sync set. What the lost copy had confirmed no longer counts
+  from then on, or the node could be added again without its records. The
+  leader commits nothing more until it has removed the node.
+- **What the log keeps.** The leader's log keeps the records after each
+  replica's last confirmed position. The limit of step 5 bounds it.
+- **Copies of a graph that the catalog does not have.** A node deletes its copy
+  when it sees that it is no longer a replica, or that the graph is deleted. If
+  a graph is not in the catalog when the node starts, it keeps the copy and
+  logs a warning: after a lost catalog it may be the last one.
+
 ## Alternatives considered
 
 - **Keep the write lock until the replicas confirm,** as accepted. Every query

@@ -194,6 +194,12 @@ impl MemoryControlPlane {
         Self::with_layout(clock, per_node)
     }
 
+    /// An empty control plane on layout 2, which replicated graphs need.
+    #[must_use]
+    pub fn with_layout2() -> Self {
+        Self::with_layout(ManualClock::new(), true)
+    }
+
     /// An empty control plane on the shared layout or, with `per_node`, on
     /// layout 2.
     fn with_layout(clock: ManualClock, per_node: bool) -> Self {
