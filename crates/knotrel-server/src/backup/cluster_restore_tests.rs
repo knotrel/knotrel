@@ -30,6 +30,8 @@ fn with_backups(dir: &TempDir) -> Build {
     let dir = dir.0.clone();
     Build {
         listening: true,
+        // A slow disk must not outlast the lease.
+        keep_lease: true,
         server: Some(Box::new(move |config: crate::ServerConfig| {
             config.with_backup_dir(dir).unwrap()
         })),
