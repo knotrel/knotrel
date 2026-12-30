@@ -27,7 +27,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::CopyId;
-use super::follower::{Failure, Followed, Follower};
+use super::follower::{Build, Failure, Followed, Follower};
+use super::memory::Memory;
 use super::replica::Answer;
 use super::serve::{COPY_ROUTE, FETCH_ROUTE, WAIT};
 use super::wire::{CopyBody, FetchBody, Head, path};
@@ -35,6 +36,7 @@ use crate::ServerConfig;
 use crate::cluster::{ClusterNode, WeakClusterNode};
 use crate::internal::Channel;
 use crate::migration::transfer::CHUNK_BYTES;
+use crate::service::{Service, WeakService};
 
 /// The directory of the data directory that holds the copies of replicated
 /// graphs that other nodes lead, one per graph.
@@ -84,13 +86,13 @@ impl Told {
 /// Starts following the graphs that this node replicates, in cluster mode
 /// with background tasks, a data directory and internal mutual TLS, which
 /// replication needs.
-pub(crate) fn start(cluster: Option<&ClusterNode>, config: &ServerConfig) {
-    let Some(cluster) = cluster.filter(|cluster| cluster.runs_background()) else {
+pub(crate) fn start(service: &Service, config: &ServerConfig) {
+    if !service.cluster().is_some_and(ClusterNode::runs_background) {
         return;
-    };
+    }
     if let (Ok(handle), Some(node)) = (
         tokio::runtime::Handle::try_current(),
-        Following::new(cluster, config),
+        Following::new(service, config),
     ) {
         handle.spawn(node.run());
     }
@@ -100,6 +102,7 @@ pub(crate) fn start(cluster: Option<&ClusterNode>, config: &ServerConfig) {
 struct Context {
     /// Weak: the tasks end with the node.
     cluster: WeakClusterNode,
+    service: WeakService,
     node: ClusterNodeId,
     config: ServerConfig,
     dir: PathBuf,
@@ -112,12 +115,14 @@ pub(super) struct Following {
 }
 
 impl Following {
-    pub(super) fn new(cluster: &ClusterNode, config: &ServerConfig) -> Option<Self> {
+    pub(super) fn new(service: &Service, config: &ServerConfig) -> Option<Self> {
+        let cluster = service.cluster()?;
         cluster.internal_tls()?;
         let root = config.persistence()?.catalog().layout().root();
         Some(Self {
             context: Arc::new(Context {
                 cluster: cluster.downgrade(),
+                service: service.downgrade(),
                 node: cluster.node_id().clone(),
                 dir: root.join(REPLICAS_DIR),
                 config: config.clone(),
@@ -522,9 +527,24 @@ impl Task {
             .ok_or_else(|| Failure::Stop("the graph's record cannot be read".into()))?;
         let settings = crate::persistence::settings_of(config, record.record.engine());
         let settings = settings.map_err(Failure::Stop)?;
-        let options = crate::durable::options(config);
-        let (dedup, epoch): (usize, Epoch) = (config.dedup_window_size(), entry.epoch);
-        Ok(move |copy| Follower::open(copy, epoch, settings, options, dedup).map(Box::new))
+        let bounded = record.bounded;
+        let tenant = crate::cluster::runtime_tenant(&entry.tenant);
+        let service = self.context.service.clone();
+        let build = Build {
+            settings,
+            options: crate::durable::options(config),
+            dedup_capacity: config.dedup_window_size(),
+            memory: Memory::new(service, tenant.clone(), &self.graph, bounded),
+        };
+        let (epoch, graph): (Epoch, _) = (entry.epoch, self.graph.clone());
+        let cluster = self.context.cluster.clone();
+        Ok(move |copy| {
+            let follower = Follower::open(copy, epoch, build)?;
+            if let Some(cluster) = cluster.upgrade().filter(|_| bounded) {
+                cluster.evictable().add(graph, tenant, follower.hot());
+            }
+            Ok(Box::new(follower))
+        })
     }
 }
 

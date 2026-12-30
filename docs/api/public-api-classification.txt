@@ -7227,6 +7227,8 @@ experimental knotrel_runtime::PlannedBatch::plannable
 experimental knotrel_runtime::PlannedBatch::planned_growth
 experimental knotrel_runtime::PlannedBatch::run
 experimental knotrel_runtime::Refusal::Unreplicated
+experimental knotrel_runtime::Reservation::grow_to
+experimental knotrel_runtime::Reservation::settle
 experimental knotrel_runtime::Wait
 experimental knotrel_runtime::Wait::Blocked
 experimental knotrel_runtime::Wait::Confirming

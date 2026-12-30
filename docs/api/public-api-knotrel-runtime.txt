@@ -1525,6 +1525,8 @@ impl core::ops::drop::Drop for knotrel_runtime::Reservation
 impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Reservation
 impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Reservation
 pub fn knotrel_runtime::Reservation::bytes(&self) -> u64
+pub fn knotrel_runtime::Reservation::grow_to(&mut self, bytes: u64) -> core::result::Result<(), knotrel_runtime::MemoryError>
+pub fn knotrel_runtime::Reservation::settle(&mut self, bytes: u64)
 pub enum knotrel_runtime::Residency
 impl core::clone::Clone for knotrel_runtime::Residency
 impl core::clone::TrivialClone for knotrel_runtime::Residency

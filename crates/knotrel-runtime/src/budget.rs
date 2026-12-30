@@ -741,6 +741,42 @@ impl Reservation {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+
+    /// Makes the reservation at least `bytes`, checking the three budgets for
+    /// what is added. For work whose size is learned as it goes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Runtime::try_reserve`](crate::Runtime::try_reserve) for the bytes
+    /// added; the reservation stays as it was.
+    pub fn grow_to(&mut self, bytes: u64) -> Result<(), crate::MemoryError> {
+        let added = bytes.saturating_sub(self.bytes);
+        if added > 0 {
+            let more = self.ledger.try_reserve(&self.account, added);
+            let mut more = more.map_err(crate::residency::memory_error)?;
+            // One reservation gives both parts back.
+            self.bytes += std::mem::take(&mut more.bytes);
+        }
+        Ok(())
+    }
+
+    /// Makes the reservation exactly `bytes`, without a check: for memory
+    /// that is in use already, as a graph's real size is settled after a
+    /// batch. Without budgets it holds nothing.
+    pub fn settle(&mut self, bytes: u64) {
+        if self.ledger.budgets().is_none() || bytes == self.bytes {
+            return;
+        }
+        let (previous, account) = (std::mem::replace(&mut self.bytes, bytes), &self.account);
+        let mut state = self.ledger.state.lock();
+        state.add(account.tenant.as_ref(), account.graph.as_ref(), |used| {
+            used.reserved = used.reserved.saturating_sub(previous).saturating_add(bytes);
+        });
+        drop(state);
+        if bytes < previous {
+            self.ledger.notify();
+        }
+    }
 }
 
 impl std::fmt::Debug for Reservation {
@@ -863,6 +899,30 @@ mod tests {
         assert_eq!(ledger.usage().unwrap().accounted_bytes, 10);
         ledger.settle(&a, 0);
         assert!(ledger.lock().graphs.is_empty());
+    }
+
+    #[test]
+    fn a_reservation_follows_the_size_of_its_work() {
+        let ledger = ledger(100, 100, 60);
+        let mut held = ledger.try_reserve(&account("a", G1), 10).unwrap();
+        held.grow_to(50).unwrap();
+        held.grow_to(20).unwrap();
+        assert_eq!((held.bytes(), ledger.lock().global_total()), (50, 50));
+        assert!(held.grow_to(61).is_err());
+        assert_eq!((held.bytes(), ledger.lock().global_total()), (50, 50));
+        // What is in use counts, over a budget too.
+        held.settle(70);
+        assert_eq!((held.bytes(), ledger.lock().global_total()), (70, 70));
+        held.settle(5);
+        assert_eq!(ledger.lock().global_total(), 5);
+        drop(held);
+        assert_eq!(ledger.lock().global_total(), 0);
+
+        let free = Arc::new(Ledger::new(ResidencyConfig::default()));
+        let mut held = free.try_reserve(&account("a", G1), 10).unwrap();
+        held.grow_to(1 << 40).unwrap();
+        held.settle(7);
+        assert_eq!((held.bytes(), free.lock().global_total()), (0, 0));
     }
 
     #[test]

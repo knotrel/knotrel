@@ -168,7 +168,7 @@ impl Drop for Cluster {
 }
 
 fn follow(node: &Node) -> tokio::task::JoinHandle<()> {
-    let following = Following::new(node.cluster(), &node.config).unwrap();
+    let following = Following::new(&node.service, &node.config).unwrap();
     tokio::spawn(following.run())
 }
 

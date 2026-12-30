@@ -595,6 +595,7 @@ struct Inner {
     gates: Arc<crate::migration::source::Gates>,
     /// The replicated graphs this node leads (ADR 0056).
     leading: Arc<crate::replication::serve::Leading>,
+    evictable: crate::replication::memory::Evictable,
     /// The data directory, whose catalog records the epochs and the
     /// quarantined copies, and whose graphs this node's capacity counts.
     persistence: Arc<crate::persistence::Persistence>,
@@ -776,6 +777,7 @@ impl ClusterNode {
                 held_moves: Mutex::default(),
                 gates: Arc::default(),
                 leading: Arc::default(),
+                evictable: Default::default(),
                 persistence,
                 owners: Arc::default(),
                 auth: Mutex::default(),
@@ -1392,6 +1394,11 @@ impl ClusterNode {
     /// The replicated graphs this node leads (ADR 0056).
     pub(crate) fn leading(&self) -> &Arc<crate::replication::serve::Leading> {
         &self.inner.leading
+    }
+
+    /// The replicas whose graphs this node may drop from memory (ADR 0041).
+    pub(crate) fn evictable(&self) -> &crate::replication::memory::Evictable {
+        &self.inner.evictable
     }
 
     /// The write gates of planned moves from this node (ADR 0028).
