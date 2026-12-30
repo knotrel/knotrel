@@ -91,7 +91,7 @@ impl ClusterNode {
     }
 
     /// The local catalog's graph `id`, in any state.
-    fn local_graph(&self, id: &str) -> Option<CatalogGraph> {
+    pub(crate) fn local_graph(&self, id: &str) -> Option<CatalogGraph> {
         let catalog = self.inner.persistence.catalog().snapshot();
         catalog.graphs().find(|graph| graph.graph_id == id).cloned()
     }

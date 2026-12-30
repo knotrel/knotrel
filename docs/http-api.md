@@ -3675,6 +3675,22 @@ curl -X POST http://n2.example:8080/v1/cluster/graphs/g_0b9f3c52-7a41-4e8d-9c6f-
   last writes may not be on enough copies, and writes wait for `min_in_sync`
   copies in sync. To serve the graph from the promoted copy alone, turn
   replication off.
+- **The old owner's return.** When the old owner starts again, its files become a
+  replica of the new owner's graph, and it fetches only what it lacks. There is
+  nothing to do.
+- **Writes that only the old owner had** are not in the graph, and are never
+  applied again. If they may have been acknowledged, the node counts them in
+  `knotrel_cluster_lost_acknowledged_writes_total` and reports them in its log,
+  which says where they are kept: in a `diverged-*` file of the replica, or, if
+  the old owner had already written them to a snapshot, as a
+  [quarantined copy](#cluster-administration-cluster-mode-experimental) of the
+  whole graph. While a node keeps such a copy, its replica cannot be made the
+  owner: delete it once you do not need it.
+- **Another replica may know more writes** than the one you promote with
+  `accept_data_loss`. At `ack` `leader` it keeps its files under
+  `replicas/<graph_id>.lost-*` in its data directory and copies the graph again;
+  delete that directory once you do not need it. At `in_sync` it stops and keeps
+  its files; to start it again, turn replication off and on, which deletes them.
 - **Refusals** answer 409 `promotion_refused`, or `promotion_not_assigned`
   without the operator's assignment, and change nothing.
 
