@@ -5953,7 +5953,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/ClusterGraph'
         - type: object
-          required: [claim, move, move_request]
+          required: [claim, move, move_request, replication]
           properties:
             claim:
               description: >-
@@ -5974,6 +5974,66 @@ components:
               oneOf:
                 - $ref: '#/components/schemas/ClusterMoveRequest'
                 - type: 'null'
+            replication:
+              description: >-
+                The graph's replicas (new in 1.9), or `null` for a graph that is not replicated.
+              oneOf:
+                - $ref: '#/components/schemas/ClusterReplication'
+                - type: 'null'
+    ClusterReplication:
+      type: object
+      description: >-
+        New in 1.9. Only the graph's owner knows how far its replicas are; on any other node
+        those members are `null`.
+      required: [ack, min_in_sync, in_sync, accepts_writes, position, replicas]
+      properties:
+        ack:
+          type: string
+          enum: [in_sync, leader]
+        min_in_sync:
+          type: [integer, 'null']
+          description: '`null` with `ack` `leader`.'
+        in_sync:
+          type: array
+          description: The nodes that must confirm a write, the owner included.
+          items:
+            type: string
+        accepts_writes:
+          type: [boolean, 'null']
+          description: >-
+            Whether the owner accepts writes now: enough nodes are in sync, and the replicas are
+            within the lag limits.
+        position:
+          type: [string, 'null']
+          pattern: '^[0-9]+$'
+          description: The end of the owner's log, a state version.
+        replicas:
+          type: array
+          items:
+            $ref: '#/components/schemas/ClusterReplica'
+    ClusterReplica:
+      type: object
+      description: New in 1.9. One replica of a graph.
+      required: [node, in_sync, synced, applied, confirmed_ms_ago]
+      properties:
+        node:
+          type: string
+        in_sync:
+          type: boolean
+        synced:
+          type: [string, 'null']
+          pattern: '^[0-9]+$'
+          description: The end of its log on disk, or `null` before its first confirmation.
+        applied:
+          type: [string, 'null']
+          pattern: '^[0-9]+$'
+          description: >-
+            Up to where it has the graph in memory, or `null` while it only stores the log, for
+            want of memory.
+        confirmed_ms_ago:
+          type: [integer, 'null']
+          minimum: 0
+          description: Milliseconds since it last confirmed what it has.
     ClusterClaim:
       type: object
       required: [node, epoch]

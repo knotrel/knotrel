@@ -369,9 +369,10 @@ impl Task {
         let mut follower = self.follower.take().ok_or_else(|| retry("no copy"))?;
         follower.learn_epoch(entry.epoch);
         let (id, fetch, commit) = follower.start_fetch(&self.context.node);
+        let applied = follower.applied();
         // Back before the answer: an error keeps the graph in memory.
         self.follower = Some(follower);
-        let body = json(&FetchBody::new(&fetch, commit));
+        let body = json(&FetchBody::new(&fetch, commit, applied));
         let answer = self.send(FETCH_ROUTE, body, MAX_ANSWER, WAIT + TIMEOUT);
         let answer = answer.await?;
         let mut follower = self.follower.take().ok_or_else(|| retry("no copy"))?;
@@ -540,8 +541,9 @@ impl Task {
         let cluster = self.context.cluster.clone();
         Ok(move |copy| {
             let follower = Follower::open(copy, epoch, build)?;
-            if let Some(cluster) = cluster.upgrade().filter(|_| bounded) {
-                cluster.evictable().add(graph, tenant, follower.hot());
+            if let Some(cluster) = cluster.upgrade() {
+                let held = cluster.held_replicas();
+                held.add(graph, tenant, bounded, follower.hot());
             }
             Ok(Box::new(follower))
         })

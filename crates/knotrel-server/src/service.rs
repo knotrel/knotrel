@@ -2899,7 +2899,7 @@ impl Service {
                 weak.upgrade().is_some_and(|inner| {
                     // Replicas first (ADR 0041 decision 5).
                     if let Some(cluster) = &inner.cluster {
-                        cluster.evictable().evict(&inner.runtime);
+                        cluster.held_replicas().evict(&inner.runtime);
                     }
                     crate::residency::Evictor::evict(&inner.runtime);
                     true

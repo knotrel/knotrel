@@ -86,24 +86,49 @@ fn below_low(runtime: &Runtime<GraphState>, bytes: u64) -> bool {
     mark(runtime, false).is_none_or(|(low, used)| used.saturating_add(bytes) <= low)
 }
 
-/// The replicas of `bounded` graphs on this node: what can be evicted.
+/// The graphs of this node's replicas. Those of `bounded` graphs can be
+/// evicted.
 #[derive(Default)]
-pub(crate) struct Evictable(Mutex<HashMap<GraphId, Known>>);
+pub(crate) struct HeldReplicas(Mutex<HashMap<GraphId, Known>>);
 
-/// A replica's tenant, and its graph while it is followed.
-type Known = (TenantId, Weak<Mutex<Option<Hot>>>);
+struct Known {
+    tenant: TenantId,
+    bounded: bool,
+    /// Gone once the replica is no longer followed.
+    hot: Weak<Mutex<Option<Hot>>>,
+}
 
-impl std::fmt::Debug for Evictable {
+impl std::fmt::Debug for HeldReplicas {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.0.lock().keys()).finish()
     }
 }
 
-impl Evictable {
-    pub(crate) fn add(&self, graph: GraphId, tenant: TenantId, hot: &Shared) {
+impl HeldReplicas {
+    pub(crate) fn add(&self, graph: GraphId, tenant: TenantId, bounded: bool, hot: &Shared) {
         let mut replicas = self.0.lock();
-        replicas.retain(|_, (_, hot)| hot.strong_count() > 0);
-        replicas.insert(graph, (tenant, Arc::downgrade(hot)));
+        replicas.retain(|_, known| known.hot.strong_count() > 0);
+        let hot = Arc::downgrade(hot);
+        let known = Known {
+            tenant,
+            bounded,
+            hot,
+        };
+        replicas.insert(graph, known);
+    }
+
+    /// How many replicas have their graph in memory, and how many only store
+    /// its log.
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        let replicas = self.0.lock();
+        let hot: Vec<_> = (replicas.values())
+            .filter_map(|known| known.hot.upgrade())
+            .collect();
+        drop(replicas);
+        // One at work has its graph, or is building it.
+        let stored = |hot: &&Shared| hot.try_lock().is_some_and(|hot| hot.is_none());
+        let stored = hot.iter().filter(stored).count();
+        ((hot.len() - stored) as u64, stored as u64)
     }
 
     /// Drops the graphs of replicas while `runtime` is over a mark that calls
@@ -116,8 +141,9 @@ impl Evictable {
             let helps = |tenant: &TenantId| over || runtime.tenant_accounted_bytes(tenant) > budget;
             let replicas: Vec<_> = {
                 let replicas = self.0.lock();
-                let some = replicas.iter().filter(|(_, (tenant, _))| helps(tenant));
-                some.filter_map(|(graph, (_, hot))| Some((graph.clone(), hot.upgrade()?)))
+                let some = replicas.iter();
+                some.filter(|(_, known)| known.bounded && helps(&known.tenant))
+                    .filter_map(|(graph, known)| Some((graph.clone(), known.hot.upgrade()?)))
                     .collect()
             };
             // One at work is passed over: it is not the least recent.

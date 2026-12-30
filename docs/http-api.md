@@ -2511,7 +2511,8 @@ being deleted (`deleting`); it shows no record fields such as `name` or
  "movable":true,"claim":{"node":"n1","epoch":"3"},
  "move":{"source":"n1","destination":"n2","epoch":"3","state":"copying"},
  "move_request":{"source":"n1","destination":"n2",
-  "requested_at":"2026-12-07T10:15:00Z","state":"pending","reason":null}}
+  "requested_at":"2026-12-07T10:15:00Z","state":"pending","reason":null},
+ "replication":null}
 ```
 
 | Field | Meaning |
@@ -2525,6 +2526,25 @@ being deleted (`deleting`); it shows no record fields such as `name` or
 | `claim` | The live claim, or `null` when no node holds one: the owner is lost or restarting, has not claimed the graph yet, or released it in a move |
 | `move` | The graph's planned move, or `null`: `copying` while the destination copies, `cutover` while the source's writes are stopped, then `committed` (the destination owns the graph) or `aborted` (the source keeps it) |
 | `move_request` | The graph's move request, or `null`: `pending` until the graph is on the destination, when the request goes away; `failed`, with its `reason`, when the move failed and the graph stayed where it was |
+
+| `replication` | New in 1.9: the graph's [replicas](#replicating-a-graph-cluster-mode-experimental-new-in-19), or `null` without any |
+
+Ask the owner of a replicated graph for its `replication`, since only the owner
+knows how far the replicas are:
+
+```json
+{"ack":"in_sync","min_in_sync":2,"in_sync":["n1","n2"],
+ "accepts_writes":true,"position":"48210",
+ "replicas":[{"node":"n2","in_sync":true,"synced":"48210",
+  "applied":"48210","confirmed_ms_ago":12}]}
+```
+
+`in_sync` names the nodes that must confirm a write, and `accepts_writes` says
+whether the owner takes writes now. `position` is the end of the owner's log; a
+replica is behind by the difference from its `synced`, which is on its disk.
+`applied` is how far it has the graph in memory: `null` means that the node has
+no memory for the graph and only stores its log. On another node,
+`accepts_writes`, `position` and the last three fields of a replica are `null`.
 
 The values of one graph are read one after another, so during a move they
 may disagree for a moment. Every answer has `Cache-Control: no-store`. When
@@ -3597,6 +3617,11 @@ it. `revision` and the `ETag` do not change with it.
   are at one of the limits `KNOTREL_CLUSTER_REPLICA_MAX_LAG_*`.
 - **Losing the owner.** This release cannot make a replica the owner yet: the
   graph is available again when its owner returns.
+- **Memory.** A replica keeps the graph in memory, under the same budgets as the
+  graphs that its node owns. Without room it goes on storing and confirming
+  every write on disk, and reads the graph into memory again once there is room.
+  The replicas of `bounded` graphs are the first to leave memory. A node without
+  memory for a replica never slows the owner down.
 - **Import and replace** of a replicated graph answer 409 `graph_replicated`.
   Load the graph first, and replicate it afterwards. A planned move is refused
   too.

@@ -872,6 +872,12 @@ components:
           type: integer
           format: uint64
           description: The commit position that the replica knows.
+        applied:
+          type: integer
+          format: uint64
+          description: |
+            The position of the replica's graph in memory; absent while the replica only stores
+            the log. The leader shows it to the operator and decides nothing by it.
     ReplicaCopyRequest:
       type: object
       additionalProperties: false

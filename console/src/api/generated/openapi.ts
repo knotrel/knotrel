@@ -2061,6 +2061,33 @@ export interface components {
       move: components['schemas']['ClusterMove'] | null;
       /** @description The graph's move request, or `null` when none is recorded (none was made, or the move completed or was withdrawn). */
       move_request: components['schemas']['ClusterMoveRequest'] | null;
+      /** @description The graph's replicas (new in 1.9), or `null` for a graph that is not replicated. */
+      replication: components['schemas']['ClusterReplication'] | null;
+    };
+    /** @description New in 1.9. Only the graph's owner knows how far its replicas are; on any other node those members are `null`. */
+    ClusterReplication: {
+      /** @enum {string} */
+      ack: 'in_sync' | 'leader';
+      /** @description `null` with `ack` `leader`. */
+      min_in_sync: number | null;
+      /** @description The nodes that must confirm a write, the owner included. */
+      in_sync: string[];
+      /** @description Whether the owner accepts writes now: enough nodes are in sync, and the replicas are within the lag limits. */
+      accepts_writes: boolean | null;
+      /** @description The end of the owner's log, a state version. */
+      position: string | null;
+      replicas: components['schemas']['ClusterReplica'][];
+    };
+    /** @description New in 1.9. One replica of a graph. */
+    ClusterReplica: {
+      node: string;
+      in_sync: boolean;
+      /** @description The end of its log on disk, or `null` before its first confirmation. */
+      synced: string | null;
+      /** @description Up to where it has the graph in memory, or `null` while it only stores the log, for want of memory. */
+      applied: string | null;
+      /** @description Milliseconds since it last confirmed what it has. */
+      confirmed_ms_ago: number | null;
     };
     ClusterClaim: {
       node: string;
