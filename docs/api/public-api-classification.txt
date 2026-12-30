@@ -2045,6 +2045,7 @@ experimental knotrel_cluster::InventoryState::as_str
 experimental knotrel_cluster::MAX_REPLICAS
 experimental knotrel_cluster::MAX_RESERVATIONS_PER_NODE
 experimental knotrel_cluster::MemoryControlPlane::with_layout2
+experimental knotrel_cluster::NewGraph::replica_set
 experimental knotrel_cluster::NewGraph::reservation
 experimental knotrel_cluster::NodeInventory
 experimental knotrel_cluster::NodeInventory::copies

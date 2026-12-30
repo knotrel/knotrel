@@ -168,6 +168,7 @@ impl Plane {
                 registration: registration.revision,
                 room: knotrel_cluster::Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         })
         .await

@@ -1200,6 +1200,9 @@ impl ControlPlane for MemoryClient {
 
     fn create_graph(&self, request: NewGraph) -> BoxFuture<'_, ControlPlaneResult<CreateOutcome>> {
         self.run(move |state, _| {
+            if request.replica_set.is_some() {
+                state.needs_layout2()?;
+            }
             let who = Who::Node(request.owner.clone());
             let graphs = [request.graph.clone()];
             state.transact(who, &graphs, |view| rules::create_graph(view, request))

@@ -429,6 +429,7 @@ async fn malformed_request(node: &Node, id: &str) -> knotrel_cluster::Versioned<
                 registration: source.revision,
                 room: Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         })
         .await

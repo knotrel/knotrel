@@ -542,7 +542,7 @@ fn translate<T: Send + 'static>(
                         received: Epoch::ZERO,
                         receipt: None,
                         phase: Phase::Holding,
-                        replica_set: None,
+                        replica_set: entry.replica_set.clone(),
                     })),
                 );
             }

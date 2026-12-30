@@ -295,6 +295,14 @@ pub(crate) struct Slots {
     pub(crate) free: u64,
 }
 
+/// Where a graph is created.
+pub(crate) enum Site {
+    /// On this node, with these replicas, if any.
+    Here(Option<knotrel_cluster::ReplicaSet>),
+    /// On another node.
+    Node(Owner),
+}
+
 /// The node a creation names as owner, and the room it reserves in there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Owner {
@@ -511,7 +519,7 @@ impl ClusterNode {
     }
 
     /// Creates `graph`'s catalog entry, in state `Loading` and naming
-    /// `owner` (this node when `None`), with its creation key checked and
+    /// the owner of `site`, with its creation key checked and
     /// `bytes` reserved on the owner in the same transaction ([ADR 0030]
     /// decision 1), and the cluster-wide tenant quota
     /// (`KNOTREL_CLUSTER_TENANT_MAX_GRAPHS`) checked. On this node the room
@@ -530,16 +538,22 @@ impl ClusterNode {
         record: String,
         creation: Option<knotrel_cluster::CreationRequest>,
         bytes: u64,
-        owner: Option<Owner>,
+        site: Site,
     ) -> Result<CreateOutcome, ControlPlaneError> {
         let now_ms = wall_clock_ms();
         // Without a registration since this node joined, the control plane
         // refuses the stale revision here: no effect.
-        let owner = owner.unwrap_or_else(|| Owner {
-            node: self.inner.node.clone(),
-            registration: self.inner.registration.lock().0,
-            room: Room::UNBOUNDED,
-        });
+        let (owner, replica_set) = match site {
+            Site::Node(owner) => (owner, None),
+            Site::Here(replica_set) => {
+                let owner = Owner {
+                    node: self.inner.node.clone(),
+                    registration: self.inner.registration.lock().0,
+                    room: Room::UNBOUNDED,
+                };
+                (owner, replica_set)
+            }
+        };
         let event = super::audit::Event::new(super::audit::Kind::CreatePlace, self).graph(&graph);
         let target = owner.node.clone();
         let placed = self
@@ -558,6 +572,7 @@ impl ClusterNode {
                     registration: owner.registration,
                     room: owner.room,
                 },
+                replica_set,
                 now_ms,
             })
             .await;
@@ -569,6 +584,45 @@ impl ClusterNode {
             Err(error) => event.failed(error),
         }
         placed
+    }
+
+    /// What an earlier creation with the key of `creation` came to, or `None`
+    /// if there was none. Creates nothing: the transaction checks the key
+    /// before the tenant's quota, which here admits no graph.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error, among them
+    /// [`Conflict::CreationKeyReused`](knotrel_cluster::Conflict::CreationKeyReused).
+    pub(crate) async fn earlier_creation(
+        &self,
+        tenant: TenantId,
+        graph: knotrel_cluster::GraphId,
+        creation: knotrel_cluster::CreationRequest,
+    ) -> Result<Option<CreateOutcome>, ControlPlaneError> {
+        let request = knotrel_cluster::NewGraph {
+            graph,
+            tenant,
+            record: String::new(),
+            owner: self.inner.node.clone(),
+            creation: Some(creation),
+            tenant_max_graphs: Some(0),
+            reservation: ReservationRequest {
+                bytes: 0,
+                registration: self.inner.registration.lock().0,
+                room: Room::UNBOUNDED,
+            },
+            replica_set: None,
+            now_ms: wall_clock_ms(),
+        };
+        match self.inner.link.plane.create_graph(request).await {
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(ControlPlaneError::Conflict(
+                knotrel_cluster::Conflict::TenantQuotaExceeded { .. }
+                | knotrel_cluster::Conflict::CreationWindowFull,
+            )) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Confirms a creation this node holds at `epoch`: advertises its new

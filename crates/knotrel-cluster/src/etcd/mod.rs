@@ -971,6 +971,11 @@ impl ControlPlane for EtcdControlPlane {
     fn create_graph(&self, request: NewGraph) -> BoxFuture<'_, ControlPlaneResult<CreateOutcome>> {
         Box::pin(async move {
             rules::check_record(&request.record)?;
+            if request.replica_set.is_some() {
+                return Err(ControlPlaneError::Conflict(
+                    Conflict::ReplicationUnsupported,
+                ));
+            }
             let keys = vec![
                 Key::Entry(request.graph.clone()),
                 Key::Tenant(request.tenant.clone()),

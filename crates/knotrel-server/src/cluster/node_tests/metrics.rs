@@ -501,6 +501,7 @@ async fn slots_and_reservations_are_read_from_the_node() {
                 registration: registration.revision,
                 room: knotrel_cluster::Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         })
         .await

@@ -2469,6 +2469,7 @@ impl ClusterNode {
             state: Arc::downgrade(&self.inner.state),
             service,
             graphs,
+            finishing: Arc::default(),
         };
         handle.spawn(async move {
             while let Some(pause) = deletion_round(&watch).await {
@@ -2569,7 +2570,13 @@ pub(crate) struct DeletionWatch {
     state: std::sync::Weak<Ownerships>,
     service: crate::service::WeakService,
     graphs: Arc<crate::graphs::Graphs>,
+    /// The creations being finished, each by one task.
+    finishing: Arc<parking_lot::Mutex<std::collections::HashSet<knotrel_cluster::GraphId>>>,
 }
+
+/// The pauses before a creation that could not be finished is tried again:
+/// the first, which doubles each time, and the longest.
+const FINISH_AGAIN: (Duration, Duration) = (Duration::from_millis(250), Duration::from_secs(30));
 
 /// One round of the deletion task: `None` once the node or the service is
 /// gone, else the pause before the next round (longer after a control
@@ -2634,14 +2641,41 @@ async fn follow_deletions(watch: &DeletionWatch) -> Result<bool, ControlPlaneErr
 
 /// Starts finishing `graph`, a creation placed on this node, in its own
 /// task ([`crate::graphs::finish_cluster_creation`]); `false` once the
-/// service is gone.
+/// service is gone. The task goes on until the graph is claimed or given up:
+/// a node that has just started may not have joined yet.
 fn start_creation(watch: &DeletionWatch, graph: knotrel_cluster::GraphId) -> bool {
-    let Some(service) = watch.service.upgrade() else {
+    if watch.service.upgrade().is_none() {
         return false;
-    };
-    let graphs = Arc::clone(&watch.graphs);
+    }
+    if !watch.finishing.lock().insert(graph.clone()) {
+        return true;
+    }
+    let (service, graphs) = (watch.service.clone(), Arc::clone(&watch.graphs));
+    let finishing = Arc::clone(&watch.finishing);
+    let mut pause = FINISH_AGAIN.0;
     tokio::spawn(async move {
-        crate::graphs::finish_cluster_creation(&service, &graphs, graph).await;
+        while let Some(service) = service.upgrade() {
+            let cluster = service.cluster().expect("only a cluster places creations");
+            let joined = cluster.has_valid_lease();
+            if joined {
+                crate::graphs::finish_cluster_creation(&service, &graphs, graph.clone()).await;
+            }
+            let done = match cluster.entry(graph.clone()).await {
+                Ok(entry) => !entry.is_some_and(|entry| {
+                    crate::graphs::is_unfinished(&service, cluster, &entry.value)
+                }),
+                Err(_) => false,
+            };
+            if done {
+                break;
+            }
+            drop(service);
+            tokio::time::sleep(pause).await;
+            if joined {
+                pause = (pause * 2).min(FINISH_AGAIN.1);
+            }
+        }
+        finishing.lock().remove(&graph);
     });
     true
 }
@@ -4109,6 +4143,7 @@ mod node_tests {
             state: Arc::downgrade(&node.cluster().inner.state),
             service: node.service.downgrade(),
             graphs: Arc::new(crate::graphs::Graphs::new(&node.config)),
+            finishing: Arc::default(),
         }
     }
 
@@ -4254,6 +4289,7 @@ mod node_tests {
                     registration: client.node(node_id("n1")).await.unwrap().unwrap().revision,
                     room: kc::Room::UNBOUNDED,
                 },
+                replica_set: None,
                 now_ms: 0,
             })
             .await

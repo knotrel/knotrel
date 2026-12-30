@@ -780,6 +780,68 @@ fn a_killed_owner_is_replaced_and_returns() {
     });
 }
 
+/// The node is killed while it creates graphs with replicas, a little later
+/// each time. The same request again always ends with one graph, which has its
+/// replicas and takes writes.
+#[test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+fn a_creation_with_replicas_is_all_or_nothing() {
+    const KILLS: u32 = 6;
+    let Some(mut cluster) = Cluster::start("creations", 1, "in_sync") else {
+        return;
+    };
+    let body = json!({"mode": "durable", "replication": {"replicas": 1}}).to_string();
+    let address = cluster.nodes[0].http;
+    let mut created = BTreeSet::from([cluster.graph.clone()]);
+    let (mut answered, mut halfway) = (0, 0);
+    for round in 0..KILLS {
+        let key = format!("creation-{round}");
+        let create = || request(address, "POST", "/v1/graphs", &key, &body);
+        let first = std::thread::scope(|scope| {
+            let first = scope.spawn(create);
+            std::thread::sleep(Duration::from_millis(u64::from(20 * round)));
+            cluster.nodes[0].kill();
+            first.join().unwrap()
+        });
+        // No entry without its replicas, whatever was written.
+        let list = until("another node answers", || {
+            let (status, list) = cluster.nodes[1].ask("GET", "/v1/graphs", &Value::Null)?;
+            (status == 200).then_some(list)
+        });
+        let listed = list["graphs"].as_array().unwrap();
+        for graph in listed {
+            assert_eq!(graph["replication"]["replicas"], json!(1), "{graph}");
+        }
+        halfway += usize::from(first.is_none() && listed.len() > created.len());
+        cluster.nodes[0].start();
+        let graph = until("the graph is created", || {
+            create().filter(|answer| answer.status == 201)
+        });
+        assert_eq!(graph.body["replication"]["replicas"], json!(1));
+        let id = graph.body["id"].as_str().unwrap().to_owned();
+        if let Some(first) = first.filter(|answer| answer.status == 201) {
+            assert_eq!(first.body["id"], json!(id));
+            answered += 1;
+        }
+        let path = format!("/v1/graphs/{id}/operations");
+        let write = json!({"op": "link", "source": "1", "target": "2"});
+        until("the graph takes writes", || {
+            let (status, _) = cluster.nodes[0].ask("POST", &path, &write)?;
+            (status == 200).then_some(())
+        });
+        assert!(created.insert(id), "one graph for each key");
+    }
+    println!("creations: of {KILLS}, {answered} answered and {halfway} halfway at the kill");
+    let (_, list) = cluster.nodes[0]
+        .ask("GET", "/v1/graphs", &Value::Null)
+        .unwrap();
+    let listed = list["graphs"].as_array().unwrap().iter();
+    let listed: BTreeSet<_> = listed
+        .map(|graph| graph["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(listed, created);
+}
+
 /// The owner is paused for longer than its lease, and goes on after another
 /// node has taken its place: it answers nothing as the owner.
 #[test]

@@ -500,6 +500,10 @@ pub struct NewGraph {
     /// The capacity the creation reserves on `owner` until the owner
     /// confirms it.
     pub reservation: ReservationRequest,
+    /// The replicas the graph starts with, if any: at epoch zero, with
+    /// `owner` alone in the in-sync set. The entry holds them from its first
+    /// revision, so the graph never exists without them.
+    pub replica_set: Option<ReplicaSet>,
     /// The creating node's wall-clock time, in milliseconds since the Unix
     /// epoch: the entry's creation time and the time the creation window is
     /// evaluated at.

@@ -110,6 +110,7 @@ impl Harness {
                         .revision,
                     room: Room::UNBOUNDED,
                 },
+                replica_set: None,
                 now_ms: 0,
             }),
         )
