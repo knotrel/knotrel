@@ -2488,7 +2488,7 @@ again:
 {"nodes":[{"node":"n1","url":"https://n1.example:8080",
   "capacity":{"graphs":3,"kept_copies":0,"max_graphs":16,"tenant_max_graphs":16,
    "memory_budget":null,"memory_used":0},
-  "drain":null}]}
+  "replicas":0,"drain":null}]}
 ```
 
 `capacity` counts the node's persisted graphs (`graphs`) and the copies it
@@ -2501,7 +2501,8 @@ the node only while `graphs` plus `kept_copies` is below `max_graphs`.
 `tenant_max_graphs` is the node's `KNOTREL_TENANT_MAX_GRAPHS`: a graph goes
 to the node only while its tenant has fewer graphs there; `null` when the
 node does not advertise it, and then not counted. `capacity`
-is `null` for a node that advertises nothing this release can read. `drain` is `null` unless the node is being
+is `null` for a node that advertises nothing this release can read. `replicas`,
+new in 1.9, counts the replicas that the node keeps of other nodes' graphs. `drain` is `null` unless the node is being
 drained (see below).
 
 The graph listing includes graphs still being created (`loading`) and graphs
@@ -2538,7 +2539,7 @@ knows how far the replicas are:
 ```json
 {"ack":"in_sync","min_in_sync":2,"in_sync":["n1","n2"],
  "accepts_writes":true,"position":"48210",
- "replicas":[{"node":"n2","in_sync":true,"synced":"48210",
+ "replicas":[{"node":"n2","in_sync":true,"leaving":false,"synced":"48210",
   "applied":"48210","confirmed_ms_ago":12}]}
 ```
 
@@ -2546,7 +2547,8 @@ knows how far the replicas are:
 whether the owner takes writes now. `position` is the end of the owner's log; a
 replica is behind by the difference from its `synced`, which is on its disk.
 `applied` is how far it has the graph in memory: `null` means that the node has
-no memory for the graph and only stores its log. On another node,
+no memory for the graph and only stores its log. `leaving` is `true` while
+another node takes the replica's place, because its node is being drained. On another node,
 `accepts_writes`, `position` and the last three fields of a replica are `null`.
 
 The values of one graph are read one after another, so during a move they
@@ -2631,6 +2633,14 @@ falls to 0, and each graph on `GET /v1/cluster/graphs/{graph_id}`. Once a
 move is committed and the destination serves the graph, the drained node
 deletes its copy of the graph. A move that fails stays `failed` on its
 graph, with the reason; withdraw it and the drain requests the move again. When no other node has room, the graphs wait.
+
+New in 1.9: a [replicated graph](#replicating-a-graph-cluster-mode-experimental-new-in-19)
+goes to one of its replicas, and the replicas on the drained node are moved to
+other nodes: each new replica is in sync before the old one is removed, so the
+graph never has fewer copies in sync than before. A replica that no other node can take
+stays, for example in a cluster of two nodes, and so does the graph if none of
+its replicas is in sync. **Before you stop the node**, check that its
+`replicas` on `GET /v1/cluster/nodes` is 0 as well.
 
 A graph that cannot move (`movable` is `false`: `in_memory` graphs, and
 `source_managed` graphs without snapshots) stays, so the node never empties.

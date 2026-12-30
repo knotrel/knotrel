@@ -201,6 +201,14 @@ impl Leading {
         !graphs.is_empty() && GraphId::new(id.as_str()).is_ok_and(|id| graphs.contains_key(&id))
     }
 
+    /// The graphs that this node leads.
+    pub(super) fn led(&self) -> Vec<(GraphId, Arc<Led>)> {
+        let graphs = self.graphs.lock();
+        let led = graphs.iter();
+        led.map(|(graph, led)| (graph.clone(), Arc::clone(led)))
+            .collect()
+    }
+
     /// Waits for its turn to apply a `replication` setting.
     pub(super) async fn setting(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.setting.lock().await
@@ -275,6 +283,8 @@ pub(crate) struct Led {
 #[derive(Debug, Default)]
 struct Replicas {
     nodes: BTreeSet<ClusterNodeId>,
+    /// Those of `nodes` that are being replaced.
+    leaving: BTreeSet<ClusterNodeId>,
     /// `None` without replicas.
     ack: Option<ReplicaAck>,
     holds: BTreeMap<ClusterNodeId, (HoldId, CommitPosition)>,
@@ -334,6 +344,7 @@ impl Led {
         }
         replicas.applied.retain(|node, _| nodes.contains(node));
         replicas.nodes = nodes;
+        replicas.leaving = set.map(|set| set.leaving.clone()).unwrap_or_default();
     }
 
     /// What the leader knows of its replicas, and up to where each has the
@@ -373,6 +384,10 @@ impl Led {
 
     pub(super) fn replicas(&self) -> BTreeSet<ClusterNodeId> {
         self.replicas.lock().nodes.clone()
+    }
+
+    pub(super) fn leaving(&self) -> BTreeSet<ClusterNodeId> {
+        self.replicas.lock().leaving.clone()
     }
 
     /// Whether the graph is being deleted or was quarantined. Its handle must

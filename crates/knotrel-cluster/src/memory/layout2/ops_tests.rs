@@ -769,6 +769,7 @@ fn ids(names: &[&str]) -> BTreeSet<ClusterNodeId> {
 
 fn replica_set(replicas: &[&str], in_sync: &[&str], epoch: u64) -> ReplicaSet {
     ReplicaSet {
+        leaving: BTreeSet::new(),
         replicas: ids(replicas),
         in_sync: ids(in_sync),
         ack: ReplicaAck::InSync { min_in_sync: 2 },
@@ -925,6 +926,7 @@ fn a_new_replica_is_registered_not_drained_and_not_in_sync() {
         (replica_set(&["b", "c", "d"], &["a"], 1), "at most two"),
         (
             ReplicaSet {
+                leaving: BTreeSet::new(),
                 ack: ReplicaAck::InSync { min_in_sync: 4 },
                 ..replica_set(&["b"], &["a"], 1)
             },
@@ -1013,6 +1015,26 @@ fn a_switchover_makes_the_old_leader_a_replica() {
     fixture.claim("b");
     assert_eq!(fixture.owner(), (id("b"), 2));
     assert_eq!(fixture.entry().replica_set, after);
+}
+
+/// The node that leaves has its replacement in the set. If it becomes the
+/// leader, the old one leaves instead, so the number of replicas stays.
+#[test]
+fn a_replica_that_leaves_does_not_count() {
+    let mut set = replica_set(&["b", "c", "d"], &["a", "b"], 1);
+    assert!(set.validate(&id("a")).is_err());
+    set.leaving = ids(&["b"]);
+    set.validate(&id("a"))
+        .expect("two replicas and one that leaves");
+    assert_eq!(set.count(), 2);
+    set.lead(&id("b"), &id("a"));
+    set.validate(&id("b"))
+        .expect("the same, with another leader");
+    assert_eq!((set.count(), &set.leaving), (2, &ids(&["a"])));
+    set.lead(&id("c"), &id("b"));
+    assert_eq!((set.count(), &set.leaving), (2, &ids(&["a"])));
+    set.leaving = ids(&["x"]);
+    assert!(set.validate(&id("c")).is_err());
 }
 
 /// A replica that left the in-sync set during the cutover may miss writes.

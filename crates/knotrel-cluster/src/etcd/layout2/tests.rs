@@ -2521,6 +2521,7 @@ async fn write_set(
             epoch: entry.value.epoch,
             expected: entry.revision,
             set: Some(crate::ReplicaSet {
+                leaving: std::collections::BTreeSet::new(),
                 replicas: ids(replicas),
                 in_sync: ids(in_sync),
                 ack: crate::ReplicaAck::InSync { min_in_sync: 2 },

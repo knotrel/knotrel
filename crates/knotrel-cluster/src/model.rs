@@ -114,6 +114,9 @@ pub enum ReplicaAck {
 pub struct ReplicaSet {
     /// The nodes that hold or are building a copy, without the leader.
     pub replicas: BTreeSet<ClusterNodeId>,
+    /// Those of `replicas` that go once the others are in sync: each has its
+    /// replacement among them. They do not count as replicas of the graph.
+    pub leaving: BTreeSet<ClusterNodeId>,
     /// The nodes that have every committed record: the leader, and some of
     /// `replicas`.
     pub in_sync: BTreeSet<ClusterNodeId>,
@@ -130,7 +133,10 @@ impl ReplicaSet {
     ///
     /// [`ControlPlaneError::Invalid`] naming the first rule broken.
     pub fn validate(&self, leader: &ClusterNodeId) -> Result<(), ControlPlaneError> {
-        if self.replicas.len() > MAX_REPLICAS {
+        if !self.leaving.is_subset(&self.replicas) {
+            return Err(invalid("a node that leaves is a replica"));
+        }
+        if self.replicas.len() > 2 * MAX_REPLICAS || self.count() > MAX_REPLICAS {
             return Err(invalid("a graph has at most two replicas"));
         }
         if self.replicas.contains(leader) {
@@ -152,6 +158,23 @@ impl ReplicaSet {
             return Err(invalid("min_in_sync must be from 1 to 3"));
         }
         Ok(())
+    }
+
+    /// How many replicas the graph is to have.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.replicas.difference(&self.leaving).count()
+    }
+
+    /// Makes the replica `node` the leader and `before`, the old one, a
+    /// replica. A node that was to leave passes that on.
+    pub(crate) fn lead(&mut self, node: &ClusterNodeId, before: &ClusterNodeId) {
+        self.replicas.remove(node);
+        self.replicas.insert(before.clone());
+        if self.leaving.remove(node) {
+            self.leaving.insert(before.clone());
+        }
+        self.in_sync = BTreeSet::from([node.clone()]);
     }
 
     /// Whether promoting `node` keeps every acknowledged write: the graph

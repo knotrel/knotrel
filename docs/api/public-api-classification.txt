@@ -2063,9 +2063,11 @@ experimental knotrel_cluster::ReplicaAck::InSync::min_in_sync
 experimental knotrel_cluster::ReplicaAck::Leader
 experimental knotrel_cluster::ReplicaSet
 experimental knotrel_cluster::ReplicaSet::ack
+experimental knotrel_cluster::ReplicaSet::count
 experimental knotrel_cluster::ReplicaSet::epoch
 experimental knotrel_cluster::ReplicaSet::has_every_acknowledged_write
 experimental knotrel_cluster::ReplicaSet::in_sync
+experimental knotrel_cluster::ReplicaSet::leaving
 experimental knotrel_cluster::ReplicaSet::replicas
 experimental knotrel_cluster::ReplicaSet::validate
 experimental knotrel_cluster::ReplicaSetChange

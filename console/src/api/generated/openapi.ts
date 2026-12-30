@@ -2007,6 +2007,8 @@ export interface components {
       url: string;
       /** @description The capacity the node advertises for placement, or `null` when it advertises none this node can read (a node of another release, or one still joining). */
       capacity: components['schemas']['ClusterCapacity'] | null;
+      /** @description New in 1.9. The replicas that the node keeps of graphs owned by other nodes, or `null` when the node does not say. A drain brings it to 0 if other nodes can take them. */
+      replicas: number | null;
       /** @description The node's drain, or `null` when it is not being drained. */
       drain: components['schemas']['ClusterDrain'] | null;
     };
@@ -2143,6 +2145,8 @@ export interface components {
     ClusterReplica: {
       node: string;
       in_sync: boolean;
+      /** @description Whether the replica goes once the others are in sync, because its node is being drained. */
+      leaving: boolean;
       /** @description The end of its log on disk, or `null` before its first confirmation. */
       synced: string | null;
       /** @description Up to where it has the graph in memory, or `null` while it only stores the log, for want of memory. */

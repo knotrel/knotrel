@@ -1325,9 +1325,11 @@ impl core::marker::UnsafeUnpin for knotrel_cluster::ReplicaSet
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ReplicaSet
 impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ReplicaSet
 pub knotrel_cluster::ReplicaSet::ack: knotrel_cluster::ReplicaAck
+pub fn knotrel_cluster::ReplicaSet::count(&self) -> usize
 pub knotrel_cluster::ReplicaSet::epoch: knotrel_cluster::Epoch
 pub fn knotrel_cluster::ReplicaSet::has_every_acknowledged_write(&self, node: &knotrel_cluster::ClusterNodeId) -> bool
 pub knotrel_cluster::ReplicaSet::in_sync: alloc::collections::btree::set::BTreeSet<knotrel_cluster::ClusterNodeId>
+pub knotrel_cluster::ReplicaSet::leaving: alloc::collections::btree::set::BTreeSet<knotrel_cluster::ClusterNodeId>
 pub knotrel_cluster::ReplicaSet::replicas: alloc::collections::btree::set::BTreeSet<knotrel_cluster::ClusterNodeId>
 pub fn knotrel_cluster::ReplicaSet::validate(&self, leader: &knotrel_cluster::ClusterNodeId) -> core::result::Result<(), knotrel_cluster::ControlPlaneError>
 pub struct knotrel_cluster::ReplicaSetChange
