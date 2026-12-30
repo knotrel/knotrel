@@ -236,29 +236,23 @@ impl MigrationCopy {
                 "the checkpoint was already received",
             ));
         }
-        let mut collector = ImageCollector::new();
-        let (header, state) = decode_checkpoint(reader, len, &self.options.limits, &mut collector)?;
-        let state = state.ok_or(StoreError::NotACheckpoint)?;
-        if header.identity.graph_id != self.mark.graph_id {
-            return Err(TransferError::GraphMismatch {
-                expected: self.mark.graph_id.clone(),
-                found: header.identity.graph_id,
-            });
-        }
-        let image = collector.into_image()?;
-        self.checkpoints
-            .publish_checkpoint(&state, &mut image.source())?;
-        drop(image);
+        let (position, window_keys) = store_checkpoint(
+            &self.checkpoints,
+            &self.mark.graph_id,
+            &self.options.limits,
+            reader,
+            len,
+        )?;
         let log = LocalLogStore::create_with(
             &self.dir.join(WAL_DIR),
             &self.mark.graph_id,
-            state.position,
+            position,
             self.options.log,
             (self.new_fs)(),
         )?;
         self.log = Some(log);
-        self.checkpoint = Some((state.position, state.window.len()));
-        Ok(state.position)
+        self.checkpoint = Some((position, window_keys));
+        Ok(position)
     }
 
     /// Verifies the record chunk of `len` bytes read from `reader` (written
@@ -296,66 +290,7 @@ impl MigrationCopy {
                 "records cannot be received before the checkpoint",
             ));
         };
-        let expected = log.appended_position();
-        let mut reader = SegmentReader::new(reader, len, expected);
-        let base = reader
-            .header(&self.mark.graph_id)
-            .map_err(|error| match error {
-                WalError::GraphMismatch { expected, found } => {
-                    TransferError::GraphMismatch { expected, found }
-                }
-                other => TransferError::Log(other),
-            })?;
-        if base > expected {
-            return Err(TransferError::Gap {
-                requested: expected,
-                available: base,
-            });
-        }
-        if base < expected {
-            return Err(TransferError::Overlap {
-                expected,
-                found: base,
-            });
-        }
-        let corrupt = |offset, kind| {
-            TransferError::Log(WalError::Corrupt {
-                segment: base,
-                offset,
-                kind,
-            })
-        };
-        if let Some(epoch) = reader.base_epoch() {
-            // An empty log starts at the checkpoint and learns its epoch here.
-            if expected == log.first_position() {
-                log.set_base_epoch(epoch)?;
-            } else if epoch != log.epochs().last_epoch() {
-                return Err(corrupt(0, CorruptKind::InvalidValue));
-            }
-        }
-        let max_body = u64::from(self.options.log.max_record_bytes);
-        let mut chunk = RecordChunk {
-            from: base,
-            to: base,
-            records: 0,
-            bytes: len,
-        };
-        loop {
-            match reader.next(max_body)? {
-                Next::End => return Ok(chunk),
-                Next::Record { record, offset } => {
-                    if record.before != chunk.to {
-                        return Err(corrupt(offset, CorruptKind::PositionGap));
-                    }
-                    log.append(&record)?;
-                    chunk.to = record.after;
-                    chunk.records += 1;
-                }
-                // In a chunk of known length, an incomplete frame is
-                // truncation in transit, never a torn tail.
-                Next::Torn { offset, kind } => return Err(corrupt(offset, kind)),
-            }
-        }
+        append_chunk(log, &self.options.log, reader, len)
     }
 
     /// Publishes the copy at the final position P (ADR 0028 decision 3):
@@ -512,9 +447,102 @@ impl MigrationCopy {
     }
 }
 
+/// Verifies the checkpoint of `len` bytes read from `reader`, which must
+/// belong to graph `graph_id`, and publishes it in `checkpoints`. Returns its
+/// position and the number of keys in its idempotency window.
+pub(super) fn store_checkpoint<R: Read>(
+    checkpoints: &LocalStore,
+    graph_id: &str,
+    limits: &ImageLimits,
+    reader: R,
+    len: u64,
+) -> Result<(CommitPosition, usize), TransferError> {
+    let mut collector = ImageCollector::new();
+    let (header, state) = decode_checkpoint(reader, len, limits, &mut collector)?;
+    let state = state.ok_or(StoreError::NotACheckpoint)?;
+    if header.identity.graph_id != graph_id {
+        return Err(TransferError::GraphMismatch {
+            expected: graph_id.to_owned(),
+            found: header.identity.graph_id,
+        });
+    }
+    let image = collector.into_image()?;
+    checkpoints.publish_checkpoint(&state, &mut image.source())?;
+    Ok((state.position, state.window.len()))
+}
+
+/// Verifies the record chunk of `len` bytes read from `reader` and appends
+/// its records to `log`, without a sync; see
+/// [`MigrationCopy::receive_records`].
+pub(super) fn append_chunk<R: Read>(
+    log: &LocalLogStore,
+    options: &LocalLogOptions,
+    reader: R,
+    len: u64,
+) -> Result<RecordChunk, TransferError> {
+    let expected = log.appended_position();
+    let mut reader = SegmentReader::new(reader, len, expected);
+    let base = reader.header(log.graph_id()).map_err(|error| match error {
+        WalError::GraphMismatch { expected, found } => {
+            TransferError::GraphMismatch { expected, found }
+        }
+        other => TransferError::Log(other),
+    })?;
+    if base > expected {
+        return Err(TransferError::Gap {
+            requested: expected,
+            available: base,
+        });
+    }
+    if base < expected {
+        return Err(TransferError::Overlap {
+            expected,
+            found: base,
+        });
+    }
+    let corrupt = |offset, kind| {
+        TransferError::Log(WalError::Corrupt {
+            segment: base,
+            offset,
+            kind,
+        })
+    };
+    if let Some(epoch) = reader.base_epoch() {
+        // An empty log starts at the checkpoint and learns its epoch here.
+        if expected == log.first_position() {
+            log.set_base_epoch(epoch)?;
+        } else if epoch != log.epochs().last_epoch() {
+            return Err(corrupt(0, CorruptKind::InvalidValue));
+        }
+    }
+    let max_body = u64::from(options.max_record_bytes);
+    let mut chunk = RecordChunk {
+        from: base,
+        to: base,
+        records: 0,
+        bytes: len,
+    };
+    loop {
+        match reader.next(max_body)? {
+            Next::End => return Ok(chunk),
+            Next::Record { record, offset } => {
+                if record.before != chunk.to {
+                    return Err(corrupt(offset, CorruptKind::PositionGap));
+                }
+                log.append(&record)?;
+                chunk.to = record.after;
+                chunk.records += 1;
+            }
+            // In a chunk of known length, an incomplete frame is
+            // truncation in transit, never a torn tail.
+            Next::Torn { offset, kind } => return Err(corrupt(offset, kind)),
+        }
+    }
+}
+
 /// The options of a copy's checkpoint store: the retention of a durable
 /// graph, so the claimed copy keeps the same rule.
-fn checkpoint_options(options: &CopyOptions) -> LocalStoreOptions {
+pub(super) fn checkpoint_options(options: &CopyOptions) -> LocalStoreOptions {
     LocalStoreOptions {
         keep: NonZeroUsize::new(RETAINED_CHECKPOINTS).unwrap_or(NonZeroUsize::MIN),
         limits: options.limits,
@@ -698,7 +726,21 @@ pub(crate) fn delete_with(fs: &dyn Fs, dir: &Path) -> Result<bool, TransferError
         Err(TransferError::CorruptMark(_) | TransferError::UnsupportedMarkVersion { .. }) => true,
         Err(error) => return Err(error),
     };
-    if !marked && names.iter().any(|name| name != MARK_TEMP_FILE) {
+    delete_marked(fs, dir, &names, marked, MIGRATION_MARK_FILE, MARK_TEMP_FILE)
+}
+
+/// Deletes the copy in `dir`, which holds the files `names`, the mark last.
+/// A directory without a mark (`marked`) is refused if it holds anything but
+/// the mark's temporary file.
+pub(super) fn delete_marked(
+    fs: &dyn Fs,
+    dir: &Path,
+    names: &[String],
+    marked: bool,
+    mark: &str,
+    temp: &str,
+) -> Result<bool, TransferError> {
+    if !marked && names.iter().any(|name| name != temp) {
         return Err(TransferError::NotAMigrationCopy);
     }
     let remove = |path: &Path| -> Result<(), TransferError> {
@@ -709,11 +751,11 @@ pub(crate) fn delete_with(fs: &dyn Fs, dir: &Path) -> Result<bool, TransferError
         };
         removed.map_err(|e| TransferError::io(IoOp::Remove, &e))
     };
-    for name in names.iter().filter(|name| *name != MIGRATION_MARK_FILE) {
+    for name in names.iter().filter(|name| *name != mark) {
         remove(&dir.join(name))?;
     }
     if marked {
-        remove(&dir.join(MIGRATION_MARK_FILE))?;
+        remove(&dir.join(mark))?;
     }
     fs::remove_dir(dir).map_err(|e| TransferError::io(IoOp::Remove, &e))?;
     // Best effort: the deletion is complete either way, and a copy that

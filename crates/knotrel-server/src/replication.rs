@@ -20,6 +20,7 @@
 )]
 
 pub(crate) mod commit;
+pub(crate) mod follower;
 mod leader;
 mod replica;
 

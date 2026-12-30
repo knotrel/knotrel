@@ -62,8 +62,8 @@ pub enum TransferError {
     /// that is not published, or reading records the hold does not cover.
     /// The text says which.
     InvalidState(&'static str),
-    /// The directory holds graph files but no migration mark: it is not a
-    /// migration copy, and nothing in it was changed.
+    /// The directory holds graph files but no mark of a copy: it may be a
+    /// graph, and nothing in it was changed.
     NotAMigrationCopy,
     /// The copy's directory already exists. Copies are never written over.
     AlreadyExists,
@@ -71,10 +71,10 @@ pub enum TransferError {
     /// [`MAX_MIGRATION_ID_BYTES`](super::MAX_MIGRATION_ID_BYTES) bytes, or a
     /// graph identifier is empty or longer than its bound.
     InvalidId,
-    /// The migration mark is damaged. Checksums detect accidental
+    /// The mark of a migration or replica copy is damaged. Checksums detect accidental
     /// corruption, not tampering.
     CorruptMark(CorruptKind),
-    /// The migration mark has a format version this build does not read.
+    /// The mark has a format version this build does not read.
     UnsupportedMarkVersion {
         /// The version found.
         found: u16,
@@ -142,17 +142,17 @@ impl fmt::Display for TransferError {
             ),
             Self::InvalidState(reason) => write!(f, "invalid transfer step: {reason}"),
             Self::NotAMigrationCopy => {
-                f.write_str("the directory holds graph files but is not a migration copy")
+                f.write_str("the directory holds graph files but no mark of a copy")
             }
-            Self::AlreadyExists => f.write_str("the migration copy's directory already exists"),
+            Self::AlreadyExists => f.write_str("the copy's directory already exists"),
             Self::InvalidId => f.write_str("invalid graph or migration identifier"),
-            Self::CorruptMark(kind) => write!(f, "corrupt migration mark: {kind}"),
+            Self::CorruptMark(kind) => write!(f, "corrupt mark of a copy: {kind}"),
             Self::UnsupportedMarkVersion { found } => write!(
                 f,
-                "migration mark has unsupported format version {found}; this release reads {}",
-                crate::formats::Format::MigrationMark.describe_readable()
+                "the mark of a copy has unsupported format version {found}; this release reads \
+                 version 1"
             ),
-            Self::Io { op, kind } => write!(f, "migration copy {op} failed: {kind}"),
+            Self::Io { op, kind } => write!(f, "copy: {op} failed: {kind}"),
             Self::Store(error) => write!(f, "checkpoint: {error}"),
             Self::Log(error) => write!(f, "log: {error}"),
         }

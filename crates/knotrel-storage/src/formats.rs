@@ -16,6 +16,7 @@
 //! | catalog | `catalog-<sequence>.knrc` | 1; 2 in cluster mode (new in 1.5) | 1, 2 |
 //! | backup manifest | `<backup_id>/MANIFEST` | 1 | 1 |
 //! | migration mark | `MIGRATION` of a migration copy (new in 1.5) | 1 | 1 |
+//! | replica mark | `REPLICA` of a replica copy (new in 1.9, no release writes it yet) | 1 | 1 |
 //! | upgrade marker | `format-upgrade.knru`, only during an upgrade | 1 | 1 |
 //!
 //! No release writes a newer version of a format into an existing directory
@@ -45,7 +46,7 @@ use crate::backup::MANIFEST_FORMAT_VERSION;
 use crate::catalog::{CATALOG_FORMAT_VERSION, CLUSTER_CATALOG_FORMAT_VERSION};
 use crate::checkpoint::CHECKPOINT_FORMAT_VERSION;
 use crate::format::FORMAT_VERSION;
-use crate::transfer::MIGRATION_MARK_FORMAT_VERSION;
+use crate::transfer::{MIGRATION_MARK_FORMAT_VERSION, REPLICA_MARK_FORMAT_VERSION};
 use crate::upgrade::MARKER_FORMAT_VERSION;
 use crate::wal::{EPOCH_SEGMENT_FORMAT_VERSION, SEGMENT_FORMAT_VERSION};
 
@@ -64,6 +65,9 @@ pub enum Format {
     BackupManifest,
     /// The mark of a migration copy ([`crate::transfer`]).
     MigrationMark,
+    /// The mark of a replica copy ([`crate::transfer::ReplicaCopy`], new in
+    /// 1.9.0).
+    ReplicaMark,
     /// The marker of an unfinished format upgrade of a data directory
     /// (new in 1.5.0).
     UpgradeMarker,
@@ -71,13 +75,14 @@ pub enum Format {
 
 impl Format {
     /// Every format, in the order of the table above.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Snapshot,
         Self::Checkpoint,
         Self::LogSegment,
         Self::Catalog,
         Self::BackupManifest,
         Self::MigrationMark,
+        Self::ReplicaMark,
         Self::UpgradeMarker,
     ];
 
@@ -91,6 +96,7 @@ impl Format {
             Self::Catalog => "catalog",
             Self::BackupManifest => "backup manifest",
             Self::MigrationMark => "migration mark",
+            Self::ReplicaMark => "replica mark",
             Self::UpgradeMarker => "upgrade marker",
         }
     }
@@ -108,6 +114,7 @@ impl Format {
             Self::Catalog => CATALOG_FORMAT_VERSION,
             Self::BackupManifest => MANIFEST_FORMAT_VERSION,
             Self::MigrationMark => MIGRATION_MARK_FORMAT_VERSION,
+            Self::ReplicaMark => REPLICA_MARK_FORMAT_VERSION,
             Self::UpgradeMarker => MARKER_FORMAT_VERSION,
         }
     }
@@ -122,6 +129,7 @@ impl Format {
             Self::Catalog => &[CATALOG_FORMAT_VERSION, CLUSTER_CATALOG_FORMAT_VERSION],
             Self::BackupManifest => &[MANIFEST_FORMAT_VERSION],
             Self::MigrationMark => &[MIGRATION_MARK_FORMAT_VERSION],
+            Self::ReplicaMark => &[REPLICA_MARK_FORMAT_VERSION],
             Self::UpgradeMarker => &[MARKER_FORMAT_VERSION],
         }
     }
@@ -219,6 +227,7 @@ mod tests {
                 "catalog",
                 "backup manifest",
                 "migration mark",
+                "replica mark",
                 "upgrade marker"
             ]
         );

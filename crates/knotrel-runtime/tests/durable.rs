@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use knotrel_runtime::{
     AdmissionLimits, DurableLog, DurableOptions, DurableStores, GroupCommit, GroupWriteError,
     Growth, Lane, RecoveryError, Runtime, RuntimeConfig, TenantId, TenantQuotas, open_checkpointed,
-    recover,
+    recover, recover_committed,
 };
 use knotrel_storage::checkpoint::{CheckpointState, CheckpointStore};
 use knotrel_storage::wal::{
@@ -1274,6 +1274,73 @@ fn recovery_falls_back_when_a_checkpoint_cannot_be_built_and_reports_replay_erro
         "{:?}",
         result.err()
     );
+}
+
+/// A replica's log may end with records that are not known to be committed.
+#[test]
+fn a_copy_recovers_only_what_is_known_to_be_committed_then_follows_its_log() {
+    let dir = TempDir::new("committed");
+    let mut graph = open(&dir);
+    commit(&mut graph, &[1], Some("a"));
+    commit(&mut graph, &[2], None);
+    checkpoint(&graph);
+    commit(&mut graph, &[3, 4], None);
+    commit(&mut graph, &[5], Some("e"));
+    drop(graph);
+
+    let recover_to = |known: u64| {
+        let (log, _) = LocalLogStore::open(dir.wal(), GRAPH, log_options()).unwrap();
+        let stores = stores(
+            Arc::new(log),
+            checkpoint_store(&dir),
+            DurableOptions::default(),
+        );
+        recover_committed(
+            stores,
+            CommitPosition::new(known),
+            |image, position| {
+                assert_eq!(image.unwrap().nodes().len(), 2);
+                Ok(position)
+            },
+            |position, record| {
+                *position = record.after;
+                Ok(record.after)
+            },
+        )
+        .unwrap()
+    };
+    // Never less than the checkpoint, never a part of a record, and never
+    // more than the log.
+    for (known, reached, replayed) in [(0, 2, 0), (3, 2, 0), (4, 4, 1), (9, 5, 2)] {
+        let recovered = recover_to(known);
+        assert_eq!(recovered.report.position.get(), reached, "known {known}");
+        assert_eq!(recovered.report.replayed, replayed);
+        assert_eq!(recovered.log.position().get(), reached);
+    }
+
+    let mut log = recover_to(4).log;
+    assert!(matches!(log.lookup("e", &[0]), IdempotencyLookup::Absent));
+    // A checkpoint is at the position reached, not at the end of the log.
+    assert_eq!(log.begin_checkpoint().unwrap().position().get(), 4);
+    let mut rest = Vec::new();
+    let store = Arc::clone(log.log());
+    store
+        .read_from(log.position(), &mut |record| {
+            rest.push(record);
+            Ok(())
+        })
+        .unwrap();
+    for record in &rest {
+        log.adopt(record).unwrap();
+    }
+    assert_eq!(log.position().get(), 5);
+    assert!(!matches!(log.lookup("e", &[0]), IdempotencyLookup::Absent));
+
+    // It cannot write before it has reached the end.
+    drop((log, store));
+    let mut log = recover_to(4).log;
+    log.stage(record(4, 5, None)).unwrap_err();
+    assert_eq!(log.log().appended_position().get(), 5);
 }
 
 #[test]

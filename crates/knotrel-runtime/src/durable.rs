@@ -791,7 +791,8 @@ pub struct RecoveryReport {
     pub skipped_checkpoints: Vec<(CommitPosition, String)>,
     /// Number of records replayed.
     pub replayed: u64,
-    /// The recovered (durable) position.
+    /// The recovered position: the end of the log, except after
+    /// [`recover_committed`].
     pub position: CommitPosition,
 }
 
@@ -852,6 +853,36 @@ impl fmt::Debug for DurableStores {
 /// as failed), and its files are left as they are.
 pub fn recover<S>(
     stores: DurableStores,
+    build: impl FnMut(Option<&LogicalImage>, CommitPosition) -> Result<S, String>,
+    replay: impl FnMut(&mut S, &LogRecord) -> Result<CommitPosition, String>,
+) -> Result<Recovered<S>, RecoveryError> {
+    recover_until(stores, None, build, replay)
+}
+
+/// [`recover`] for a replica's copy (ADR 0056), whose log may end with records
+/// that are not known to be committed: replays those up to `known`, or up to
+/// the newest checkpoint if that is later, since a checkpoint holds committed
+/// records only.
+///
+/// The [`DurableLog`] is then at a position before the end of its log. It
+/// follows the log with [`DurableLog::adopt`] and takes checkpoints at its own
+/// position. It refuses to write until it has reached the end.
+///
+/// # Errors
+///
+/// Those of [`recover`].
+pub fn recover_committed<S>(
+    stores: DurableStores,
+    known: CommitPosition,
+    build: impl FnMut(Option<&LogicalImage>, CommitPosition) -> Result<S, String>,
+    replay: impl FnMut(&mut S, &LogRecord) -> Result<CommitPosition, String>,
+) -> Result<Recovered<S>, RecoveryError> {
+    recover_until(stores, Some(known), build, replay)
+}
+
+fn recover_until<S>(
+    stores: DurableStores,
+    known: Option<CommitPosition>,
     mut build: impl FnMut(Option<&LogicalImage>, CommitPosition) -> Result<S, String>,
     mut replay: impl FnMut(&mut S, &LogRecord) -> Result<CommitPosition, String>,
 ) -> Result<Recovered<S>, RecoveryError> {
@@ -863,6 +894,8 @@ pub fn recover<S>(
         .checkpoints()
         .map_err(RecoveryError::Checkpoints)?;
     infos.sort_by_key(|info| std::cmp::Reverse(info.position));
+    let newest = infos.first().map_or(CommitPosition::ZERO, |i| i.position);
+    let until = known.map_or(durable, |known| known.max(newest).min(durable));
     let mut skipped = Vec::new();
     let mut start: Option<(S, IdempotencyWindow, CommitPosition, bool)> = None;
     for info in &infos {
@@ -930,7 +963,12 @@ pub fn recover<S>(
     }
     let mut replayed = 0u64;
     let mut failure: Option<RecoveryError> = None;
+    let mut stopped = false;
     let read = log.read_from(position, &mut |record| {
+        if record.after > until {
+            stopped = true;
+            return Err(WalError::InvalidRecord("end of the replay".into()));
+        }
         let reached = match replay(&mut state, &record) {
             Ok(reached) => reached,
             Err(reason) => {
@@ -959,8 +997,7 @@ pub fn recover<S>(
     if let Some(failure) = failure {
         return Err(failure);
     }
-    let end = read.map_err(RecoveryError::Log)?;
-    if end != durable || position != durable {
+    if !stopped && (read.map_err(RecoveryError::Log)? != durable || position != durable) {
         return Err(RecoveryError::Gap {
             needed: position,
             first,

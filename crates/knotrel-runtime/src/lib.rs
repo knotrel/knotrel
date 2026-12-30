@@ -130,7 +130,7 @@ pub use deletion::{Deletion, DrainOutcome};
 pub use durable::{
     CheckpointError, CheckpointReport, CheckpointTicket, DurabilityError, DurableLog,
     DurableOptions, DurableStores, LogAppender, Recovered, RecoveryError, RecoveryReport,
-    open_checkpointed, recover,
+    open_checkpointed, recover, recover_committed,
 };
 pub use fence::{
     FencedError, Fencing, LeaseClock, Ownership, OwnershipLease, OwnershipProvider, Refusal,

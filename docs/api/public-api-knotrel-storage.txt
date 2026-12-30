@@ -1145,12 +1145,13 @@ impl core::marker::Unpin for knotrel_storage::formats::Format
 impl core::marker::UnsafeUnpin for knotrel_storage::formats::Format
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::formats::Format
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::formats::Format
-pub const knotrel_storage::formats::Format::ALL: [Self; 7]
+pub const knotrel_storage::formats::Format::ALL: [Self; 8]
 pub knotrel_storage::formats::Format::BackupManifest
 pub knotrel_storage::formats::Format::Catalog
 pub knotrel_storage::formats::Format::Checkpoint
 pub knotrel_storage::formats::Format::LogSegment
 pub knotrel_storage::formats::Format::MigrationMark
+pub knotrel_storage::formats::Format::ReplicaMark
 pub knotrel_storage::formats::Format::Snapshot
 pub knotrel_storage::formats::Format::UpgradeMarker
 pub fn knotrel_storage::formats::Format::describe_readable(self) -> alloc::string::String
@@ -1259,6 +1260,8 @@ pub fn knotrel_storage::transfer::MigrationCopy::receive_checkpoint<R: alloc::io
 pub fn knotrel_storage::transfer::MigrationCopy::receive_image<R: alloc::io::read::Read>(&mut self, reader: R, len: u64) -> core::result::Result<knotrel_storage::SnapshotId, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::MigrationCopy::receive_records<R: alloc::io::read::Read>(&mut self, reader: R, len: u64) -> core::result::Result<knotrel_storage::transfer::RecordChunk, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::MigrationCopy::received_position(&self) -> core::option::Option<knotrel_storage::wal::CommitPosition>
+pub const knotrel_storage::transfer::REPLICA_MARK_FILE: &str = "REPLICA"
+pub const knotrel_storage::transfer::REPLICA_MARK_FORMAT_VERSION: u16 = 1u16
 pub struct knotrel_storage::transfer::RecordChunk
 impl core::clone::Clone for knotrel_storage::transfer::RecordChunk
 impl core::clone::TrivialClone for knotrel_storage::transfer::RecordChunk
@@ -1278,6 +1281,23 @@ pub knotrel_storage::transfer::RecordChunk::bytes: u64
 pub knotrel_storage::transfer::RecordChunk::from: knotrel_storage::wal::CommitPosition
 pub knotrel_storage::transfer::RecordChunk::records: u64
 pub knotrel_storage::transfer::RecordChunk::to: knotrel_storage::wal::CommitPosition
+pub struct knotrel_storage::transfer::ReplicaCopy { /* private fields */ }
+impl core::fmt::Debug for knotrel_storage::transfer::ReplicaCopy
+impl core::marker::Freeze for knotrel_storage::transfer::ReplicaCopy
+impl core::marker::Send for knotrel_storage::transfer::ReplicaCopy
+impl core::marker::Sync for knotrel_storage::transfer::ReplicaCopy
+impl core::marker::Unpin for knotrel_storage::transfer::ReplicaCopy
+impl core::marker::UnsafeUnpin for knotrel_storage::transfer::ReplicaCopy
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::ReplicaCopy
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::ReplicaCopy
+pub fn knotrel_storage::transfer::ReplicaCopy::checkpoints(&self) -> &alloc::sync::Arc<knotrel_storage::LocalStore>
+pub fn knotrel_storage::transfer::ReplicaCopy::copy_id(&self) -> u128
+pub fn knotrel_storage::transfer::ReplicaCopy::end(&self) -> knotrel_storage::wal::CommitPosition
+pub fn knotrel_storage::transfer::ReplicaCopy::log(&self) -> &alloc::sync::Arc<knotrel_storage::wal::LocalLogStore>
+pub fn knotrel_storage::transfer::ReplicaCopy::open(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: knotrel_storage::transfer::CopyOptions) -> core::result::Result<core::option::Option<Self>, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::ReplicaCopy::receive<R: alloc::io::read::Read>(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, copy_id: u128, epoch: u64, checkpoint: R, len: u64, options: knotrel_storage::transfer::CopyOptions) -> core::result::Result<Self, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::ReplicaCopy::receive_records<R: alloc::io::read::Read>(&self, reader: R, len: u64) -> core::result::Result<knotrel_storage::transfer::RecordChunk, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::ReplicaCopy::set_aside_after(&self, position: knotrel_storage::wal::CommitPosition) -> core::result::Result<core::option::Option<knotrel_storage::wal::SetAside>, knotrel_storage::transfer::TransferError>
 pub const knotrel_storage::transfer::SNAPSHOTS_DIR: &str = "snapshots"
 pub enum knotrel_storage::transfer::TransferError
 impl core::clone::Clone for knotrel_storage::transfer::TransferError
@@ -1346,6 +1366,7 @@ pub fn knotrel_storage::transfer::TransferSource::write_records<W: core::io::wri
 pub const knotrel_storage::transfer::WAL_DIR: &str = "wal"
 pub fn knotrel_storage::transfer::claim_migration_copy(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: knotrel_storage::transfer::CopyOptions) -> core::result::Result<knotrel_storage::transfer::CopyReport, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::delete_migration_copy(dir: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<bool, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::delete_replica_copy(dir: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<bool, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::read_copy_mark(dir: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<core::option::Option<knotrel_storage::transfer::CopyMark>, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::verify_migration_copy(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: knotrel_storage::transfer::CopyOptions) -> core::result::Result<knotrel_storage::transfer::CopyReport, knotrel_storage::transfer::TransferError>
 pub mod knotrel_storage::upgrade

@@ -66,6 +66,13 @@
 //! and recovery opens it like any durable graph. [`verify_migration_copy`]
 //! checks a published copy again, for example after a restart.
 //!
+//! # A replica's copy
+//!
+//! [`ReplicaCopy`] (new in 1.9.0) receives the same bytes, but it never ends:
+//! it follows the graph's leader for as long as the graph is replicated
+//! ([ADR 0056](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0056-replicated-commits-and-the-turn.md)).
+//! It has a mark of its own, [`REPLICA_MARK_FILE`].
+//!
 //! # Crashes
 //!
 //! - Before the mark is published, the directory holds at most a temporary
@@ -146,6 +153,7 @@
 mod copy;
 mod error;
 mod mark;
+mod replica;
 mod source;
 
 #[cfg(test)]
@@ -159,5 +167,8 @@ pub use error::TransferError;
 pub use mark::{
     CopyMark, CopyState, MAX_MIGRATION_ID_BYTES, MIGRATION_MARK_FILE,
     MIGRATION_MARK_FORMAT_VERSION, read_copy_mark,
+};
+pub use replica::{
+    REPLICA_MARK_FILE, REPLICA_MARK_FORMAT_VERSION, ReplicaCopy, delete_replica_copy,
 };
 pub use source::{RecordChunk, TransferSource};

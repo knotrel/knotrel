@@ -19,6 +19,9 @@ mod plan_tests;
 #[path = "replication/commit_tests.rs"]
 mod replicated_tests;
 
+#[path = "replication/follower_tests.rs"]
+mod follower_tests;
+
 const ENGINES: [EngineConfig; 4] = [
     EngineConfig::CompactBfs,
     EngineConfig::EulerTour,

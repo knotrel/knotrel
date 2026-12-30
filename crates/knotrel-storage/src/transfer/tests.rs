@@ -21,6 +21,8 @@ use crate::wal::{
     LogStore, WalError,
 };
 
+mod replica;
+
 const GRAPH: &str = "g_transfer";
 
 fn p(position: u64) -> CommitPosition {
