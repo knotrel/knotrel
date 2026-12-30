@@ -22,6 +22,7 @@
 pub(crate) mod commit;
 pub(crate) mod follow;
 pub(crate) mod follower;
+mod lag;
 mod leader;
 pub(crate) mod members;
 mod replica;

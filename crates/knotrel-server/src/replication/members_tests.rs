@@ -7,18 +7,20 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use knotrel_cluster::{ClusterNodeId, ControlPlane as _, GraphId, MemoryControlPlane, Revision};
+use knotrel_cluster::{
+    ClusterNodeId, ControlPlane as _, GraphId, MemoryControlPlane, ReplicaAck, Revision,
+};
 use knotrel_storage::wal::CommitPosition;
 use serde_json::{Value, json};
 
 use super::commit::Commits;
 use super::leader::{FetchDecision, InSyncSet};
 use super::members::{Start, lead};
-use super::network_tests::{change, n, names};
+use super::network_tests::{IN_SYNC, change_at, n, names};
 use super::{CopyId, leader};
+use crate::ReplicationLimits;
+use crate::cluster::audit::{Kind, Outcome};
 use crate::migration::test_support::*;
-
-const LAG: Duration = Duration::from_millis(1500);
 
 // ----- When a change is asked for -------------------------------------------
 
@@ -121,6 +123,14 @@ fn build(name: &'static str) -> Build {
         server: Some(Box::new(|config| {
             config.with_request_timeout(Duration::from_secs(3)).unwrap()
         })),
+        settings: Some(Box::new(|settings| {
+            let limits = ReplicationLimits {
+                lag_timeout: Duration::from_secs(2),
+                max_lag: Duration::from_secs(1),
+                ..ReplicationLimits::default()
+            };
+            settings.with_replication_limits(limits).unwrap()
+        })),
         ..Build::default()
     }
 }
@@ -133,8 +143,9 @@ struct Nodes {
 }
 
 impl Nodes {
-    /// `n1` leads a durable graph with two writes, replicated on `n2`.
-    async fn new() -> Self {
+    /// `n1` leads a durable graph with two writes, replicated on `n2` at
+    /// level `ack`.
+    async fn new(ack: ReplicaAck) -> Self {
         let plane = MemoryControlPlane::with_layout2();
         let n1 = Process::start(&plane, "n1", || build("n1")).await;
         let n2 = Process::start(&plane, "n2", || build("n2")).await;
@@ -143,11 +154,11 @@ impl Nodes {
         link(n1.node(), &id, 10).await;
         let nodes = Self { plane, n1, n2, id };
         let graph = nodes.graph();
-        let entry = change(nodes.n1.node(), &graph, Some(&["n2"]), &["n1"]).await;
+        let entry = change_at(nodes.n1.node(), &graph, Some(&["n2"]), &["n1"], ack).await;
         let service = nodes.n1.node().service.clone();
         let led = async move {
             let cluster = service.cluster().unwrap();
-            lead(&service, cluster, &entry, Start::Enabled, LAG).await
+            lead(&service, cluster, &entry, Start::Enabled).await
         };
         // In the process, so that its tasks end with a crash.
         nodes.n1.spawn(led).await.unwrap().unwrap();
@@ -166,6 +177,12 @@ impl Nodes {
 
     async fn members_are(&self, members: &[&str]) {
         eventually(async || self.members().await == names(members)).await;
+    }
+
+    /// How many `event`s `n1` wrote as applied.
+    fn audited(&self, event: Kind) -> u64 {
+        let telemetry = self.n1.node().cluster().telemetry();
+        telemetry.audit_events(event, Outcome::Applied)
     }
 
     /// The status and code of a write on `n1`.
@@ -207,7 +224,7 @@ impl Drop for Nodes {
 async fn the_set_follows_a_replica_that_stops_and_returns() {
     let ok = (StatusCode::OK, json!(true));
     let refused = |code: &str| (StatusCode::SERVICE_UNAVAILABLE, json!(code));
-    let mut nodes = Nodes::new().await;
+    let mut nodes = Nodes::new(IN_SYNC).await;
     nodes.members_are(&["n1", "n2"]).await;
     link(nodes.n1.node(), &nodes.id, 20).await;
 
@@ -215,6 +232,8 @@ async fn the_set_follows_a_replica_that_stops_and_returns() {
     // Written here and not there: its caller cannot know.
     assert_eq!(nodes.write(30).await, refused("commit_unconfirmed"));
     nodes.members_are(&["n1"]).await;
+    assert_eq!(nodes.audited(Kind::ReplicaJoin), 1);
+    assert_eq!(nodes.audited(Kind::ReplicaLeave), 1);
     eventually(async || nodes.write(40).await == refused("replication_unavailable")).await;
     assert_eq!(nodes.read(20).await, ok);
     let unknown = (StatusCode::NOT_FOUND, json!("unknown_node"));
@@ -227,12 +246,37 @@ async fn the_set_follows_a_replica_that_stops_and_returns() {
     link(nodes.n1.node(), &nodes.id, 50).await;
 }
 
+/// At level `leader` a commit waits for no replica, but writes stop while no
+/// replica has the newest ones for too long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_level_leader_writes_stop_when_the_replicas_are_far_behind() {
+    let mut nodes = Nodes::new(ReplicaAck::Leader).await;
+    nodes.members_are(&["n1", "n2"]).await;
+    nodes.n2.crash().await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    let lagging = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!("replication_lagging"),
+    );
+    eventually(async || nodes.write(30).await == lagging).await;
+    assert_eq!(nodes.read(20).await, (StatusCode::OK, json!(true)));
+    // One event for the period, not one per refused write.
+    assert_eq!(nodes.write(30).await, lagging);
+    eventually(async || nodes.audited(Kind::ReplicationLag) == 1).await;
+    assert_eq!(nodes.audited(Kind::ReplicationLagEnd), 0);
+
+    nodes.n2.restart().await;
+    eventually(async || nodes.write(40).await.0 == StatusCode::OK).await;
+    eventually(async || nodes.audited(Kind::ReplicationLagEnd) == 1).await;
+    assert_eq!(nodes.audited(Kind::ReplicationLag), 1);
+}
+
 /// A restarted leader does not know which of its last writes were committed:
 /// it answers nothing until its replica has them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_leader_serves_once_its_log_is_committed() {
     let ok = (StatusCode::OK, json!(true));
-    let mut nodes = Nodes::new().await;
+    let mut nodes = Nodes::new(IN_SYNC).await;
     nodes.members_are(&["n1", "n2"]).await;
     link(nodes.n1.node(), &nodes.id, 20).await;
     nodes.n2.crash().await;
@@ -259,7 +303,7 @@ async fn a_restarted_leader_serves_once_its_log_is_committed() {
 /// A write that waits for a replica does not keep a deleted graph.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replicated_graph_can_be_deleted() {
-    let mut nodes = Nodes::new().await;
+    let mut nodes = Nodes::new(IN_SYNC).await;
     nodes.members_are(&["n1", "n2"]).await;
     nodes.n2.crash().await;
     let (status, code) = nodes.write(20).await;

@@ -163,6 +163,21 @@ impl Leading {
         graphs.get(graph).is_some_and(|now| Arc::ptr_eq(now, led))
     }
 
+    /// Whether the replicas of the local graph `id` lag too much for a write
+    /// (ADR 0039 decision 6).
+    pub(crate) fn is_lagging(&self, id: &knotrel_runtime::GraphId) -> bool {
+        let led = {
+            let graphs = self.graphs.lock();
+            if graphs.is_empty() {
+                return false;
+            }
+            GraphId::new(id.as_str())
+                .ok()
+                .and_then(|id| graphs.get(&id).cloned())
+        };
+        led.is_some_and(|led| led.commits.refuses_for_lag())
+    }
+
     /// Whether the writes of the local graph `id` wait for replicas.
     pub(crate) fn waits_for_replicas(&self, id: &knotrel_runtime::GraphId) -> bool {
         let graphs = self.graphs.lock();
@@ -203,6 +218,8 @@ pub(crate) struct Led {
     log: Arc<dyn LogStore>,
     checkpoints: Arc<dyn CheckpointStore + Send + Sync>,
     replicas: Mutex<Replicas>,
+    /// How much of the log is kept for a replica.
+    max_retained: u64,
 }
 
 /// The graph's replicas, and up to where each has the log. The log keeps the
@@ -229,6 +246,7 @@ impl Led {
         commits: Arc<Commits>,
         handle: GraphHandle<GraphState>,
         (log, checkpoints): (Arc<dyn LogStore>, Arc<dyn CheckpointStore + Send + Sync>),
+        max_retained: u64,
     ) -> Self {
         Self {
             commits,
@@ -236,6 +254,7 @@ impl Led {
             log,
             checkpoints,
             replicas: Mutex::default(),
+            max_retained,
         }
     }
 
@@ -269,6 +288,29 @@ impl Led {
         )
     }
 
+    /// Whether the log after `position` is more than is kept for a replica.
+    fn is_past_limit(&self, position: CommitPosition) -> bool {
+        super::lag::retained(self.log.as_ref(), position) > self.max_retained
+    }
+
+    /// Lets go of the log that a replica needs once it is more than the limit
+    /// (ADR 0041 decision 6): the replica starts a new copy if the records
+    /// after its position are removed. Blocking.
+    pub(super) fn limit_retained(&self) {
+        let mut replicas = self.replicas.lock();
+        let holds = &mut replicas.holds;
+        let past = holds.extract_if(.., |_, (_, at)| self.is_past_limit(*at));
+        for (node, (hold, at)) in past {
+            tracing::warn!(
+                graph_id = self.log.graph_id(),
+                node = node.as_str(),
+                position = at.get(),
+                "a replica is too far behind: its part of the log is no longer kept"
+            );
+            let _ = self.log.release_hold(hold);
+        }
+    }
+
     fn has_replica(&self, node: &ClusterNodeId) -> bool {
         self.replicas.lock().nodes.contains(node)
     }
@@ -283,7 +325,9 @@ impl Led {
         }
         // The new one first: nothing after `position` is ever unprotected.
         // Without one, a replica that falls behind starts a new copy.
-        if let Ok(hold) = self.log.place_hold(position) {
+        if !self.is_past_limit(position)
+            && let Ok(hold) = self.log.place_hold(position)
+        {
             replicas.holds.insert(node.clone(), (hold, position));
             if let Some((hold, _)) = held {
                 let _ = self.log.release_hold(hold);

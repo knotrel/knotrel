@@ -199,7 +199,7 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
     .collect();
     assert_eq!(families, expected);
     // 36 request counters, 9 + 3 + 3 histograms of 15 buckets, a sum and a
-    // count each, the loss counter, the lease gauge, 24 x 3 audit counters,
+    // count each, the loss counter, the lease gauge, 28 x 3 audit counters,
     // 3 x 4 authentication counters, 6 probe counters, the fence and
     // exclusion gauges, 2 x 9 internal TLS refusal counters and 2 reload
     // counters, 2 x 6 placement counters, 4 reservation refusal counters, 5
@@ -207,7 +207,7 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
     // reservation gauges before the first reading).
     assert_eq!(
         samples.len(),
-        36 + (9 + 3 + 3) * 17 + 2 + 72 + 12 + 6 + 2 + 18 + 2 + 12 + 4 + 5 + 4
+        36 + (9 + 3 + 3) * 17 + 2 + 84 + 12 + 6 + 2 + 18 + 2 + 12 + 4 + 5 + 4
     );
 }
 

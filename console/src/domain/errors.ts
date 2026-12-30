@@ -104,6 +104,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
     'The request rate limit of this identity (KNOTREL_RATE_LIMIT) was reached; nothing was done. Retry after the time the server indicated.',
   release_refused:
     'No graph can be made from this copy; the message says why. Nothing was created or changed.',
+  replication_lagging:
+    'The replicas of this graph are too far behind. Nothing was applied; retry later.',
   replication_unavailable:
     'Too few nodes of this replicated graph are in sync. Nothing was applied; retry later.',
   request_timeout:

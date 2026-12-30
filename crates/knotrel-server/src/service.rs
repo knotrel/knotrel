@@ -701,6 +701,10 @@ pub(crate) enum ClusterRefusal {
     /// does not know yet what is committed: nothing was applied (HTTP 503
     /// `replication_unavailable`, ADR 0056).
     Unreplicated,
+    /// No replica has the newest writes of a graph at level `leader`, up to a
+    /// limit: the write was not admitted (HTTP 503 `replication_lagging`,
+    /// ADR 0039 decision 6).
+    Lagging,
 }
 
 /// The cluster answer of a fencing refusal: nothing ran.
@@ -3827,6 +3831,7 @@ impl Service {
     ///
     /// # Errors
     ///
+    /// [`ClusterRefusal::Lagging`] while the replicas lag too much;
     /// [`ClusterRefusal::Moving`] while the graph is in the write cutover
     /// of a planned move from this node.
     pub(crate) fn admit_write(
@@ -3836,6 +3841,9 @@ impl Service {
         let (Some(cluster), Target::Graph(scoped)) = (self.cluster(), target) else {
             return Ok(None);
         };
+        if cluster.leading().is_lagging(scoped.handle.id()) {
+            return Err(ServiceError::Cluster(ClusterRefusal::Lagging));
+        }
         cluster
             .gates()
             .admit(scoped.handle.id().as_str(), cluster.now())

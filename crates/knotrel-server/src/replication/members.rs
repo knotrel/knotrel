@@ -26,12 +26,8 @@ use super::AckLevel;
 use super::commit::Commits;
 use super::leader::{Change, InSyncSet, Leader};
 use super::serve::{Led, leads};
-use crate::cluster::ClusterNode;
+use crate::cluster::{ClusterNode, audit};
 use crate::service::{GraphState, Service, WeakService};
-
-/// How long a member may go without confirming the leader's log before it is
-/// removed from the in-sync set (ADR 0041 decision 6).
-const LAG: Duration = Duration::from_secs(5);
 
 /// How often the members of a graph are checked.
 const EVERY: Duration = Duration::from_millis(200);
@@ -60,19 +56,19 @@ pub(crate) fn start(service: &Service) {
         return;
     }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(run(service.downgrade(), LAG));
+        handle.spawn(run(service.downgrade()));
     }
 }
 
-/// Leads each graph that this node claimed; `lag` as [`LAG`].
-pub(super) async fn run(service: WeakService, lag: Duration) {
+/// Leads each graph that this node claimed.
+async fn run(service: WeakService) {
     loop {
         let Some(service) = service.upgrade() else {
             return;
         };
         let cluster = service.cluster().expect("only a cluster has replicas");
         for (graph, epoch) in cluster.leading().to_lead() {
-            match lead_claimed(&service, cluster, &graph, epoch, lag).await {
+            match lead_claimed(&service, cluster, &graph, epoch).await {
                 Ok(()) => cluster.leading().settled(&graph, epoch),
                 Err(reason) => {
                     if cluster.leading().failed(&graph, epoch) {
@@ -98,7 +94,6 @@ async fn lead_claimed(
     cluster: &ClusterNode,
     graph: &GraphId,
     epoch: Epoch,
-    lag: Duration,
 ) -> Result<(), String> {
     let entry = cluster.entry(graph.clone()).await;
     let entry = entry.map_err(|error| error.to_string())?;
@@ -112,7 +107,7 @@ async fn lead_claimed(
         // A later claim is on its way.
         return Ok(());
     }
-    lead(service, cluster, &entry, Start::Claimed, lag).await
+    lead(service, cluster, &entry, Start::Claimed).await
 }
 
 /// Commits the graph of `entry` through its replicas from now on, and starts
@@ -126,7 +121,6 @@ pub(crate) async fn lead(
     cluster: &ClusterNode,
     entry: &Versioned<CatalogEntry>,
     start: Start,
-    lag: Duration,
 ) -> Result<(), String> {
     let graph = entry.value.graph.clone();
     let Some(set) = entry.value.replica_set.clone() else {
@@ -141,6 +135,7 @@ pub(crate) async fn lead(
     let before = cluster.leading().remove(&graph);
     let (node, epoch) = (cluster.node_id().clone(), entry.value.epoch);
     let in_sync = in_sync(entry);
+    let limits = *cluster.replication_limits();
     let attached = handle.clone();
     let made = tokio::task::spawn_blocking(move || {
         attached.write_withheld(Instant::now() + LOAD, |state: &mut GraphState| {
@@ -157,7 +152,11 @@ pub(crate) async fn lead(
                 }
             };
             let leader = Leader::new(node, epoch, level(set.ack), in_sync, synced, known);
-            let commits = Arc::new(Commits::new(epoch, leader, synced));
+            let commits = Commits::new(epoch, leader, synced);
+            let commits = Arc::new(match set.ack {
+                ReplicaAck::InSync { .. } => commits,
+                ReplicaAck::Leader => commits.limited(limits, Arc::clone(&stores.0)).ok()?,
+            });
             log.replicate_through(Some(Arc::clone(&commits) as _));
             Some((commits, stores, set))
         })
@@ -165,8 +164,8 @@ pub(crate) async fn lead(
     let made = made.await.map_err(|error| error.to_string())?;
     let (commits, stores, set) = made
         .map_err(|_| "the graph failed or cannot be loaded")?
-        .ok_or("the graph is not durable, or its checkpoints cannot be read")?;
-    let led = Arc::new(Led::new(commits, handle, stores));
+        .ok_or("the graph is not durable, or its stores cannot be read")?;
+    let led = Arc::new(Led::new(commits, handle, stores, limits.max_retained_bytes));
     let replicas = Arc::clone(&led);
     let nodes = set.replicas;
     tokio::task::spawn_blocking(move || replicas.set_replicas(nodes))
@@ -180,7 +179,7 @@ pub(crate) async fn lead(
         in_doubt = led.commits().in_doubt(),
         "leading a replicated graph"
     );
-    tokio::spawn(keep(service.downgrade(), graph, led, set.ack, lag));
+    tokio::spawn(keep(service.downgrade(), graph, led, set.ack));
     Ok(())
 }
 
@@ -202,13 +201,42 @@ fn in_sync(entry: &Versioned<CatalogEntry>) -> InSyncSet {
     }
 }
 
+/// Audits the periods in which writes of a graph are refused because its
+/// replicas lag (ADR 0039 decision 6).
+#[derive(Debug, Default)]
+struct Refusals {
+    ongoing: bool,
+}
+
+impl Refusals {
+    /// Writes the start of a period once a write was refused, and its end
+    /// once writes are admitted again.
+    fn check(&mut self, cluster: &ClusterNode, graph: &GraphId, commits: &Commits) {
+        let event = |kind| {
+            let event = audit::Event::new(kind, cluster);
+            event.graph(graph.as_str()).epoch(commits.epoch())
+        };
+        if commits.take_refused() && !self.ongoing {
+            self.ongoing = true;
+            event(audit::Kind::ReplicationLag)
+                .applied("the replicas are too far behind: writes are refused");
+        }
+        if self.ongoing && !commits.is_lagging() {
+            self.ongoing = false;
+            event(audit::Kind::ReplicationLagEnd).applied("writes are admitted again");
+        }
+    }
+}
+
 /// Changes the in-sync set of `graph` while this node leads it through `led`.
-async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaAck, lag: Duration) {
+async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaAck) {
     let mut failing = false;
+    let mut refusals = Refusals::default();
     let mut draining: Option<Instant> = None;
     while let Some(service) = service.upgrade() {
         let cluster = service.cluster().expect("only a cluster has replicas");
         let leading = cluster.leading();
+        let lag = cluster.replication_limits().lag_timeout;
         if !leading.leads_through(&graph, &led) {
             return;
         }
@@ -217,6 +245,7 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaA
             return;
         }
         let commits = led.commits();
+        refusals.check(cluster, &graph, commits);
         if !leads(cluster, &led) {
             // The lease may still be renewed. A lost claim ends the wait of a
             // commit by itself.
@@ -225,6 +254,8 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaA
             match apply(cluster, &graph, &led, ack, &change).await {
                 Ok(true) => failing = false,
                 Ok(false) => {
+                    changes(cluster, &graph, &led, &change)
+                        .refused("this node no longer leads the graph");
                     tracing::warn!(
                         graph_id = graph.as_str(),
                         "this node no longer leads the graph"
@@ -234,12 +265,15 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaA
                 // The next round sends the same change again.
                 Err(error) => {
                     if !std::mem::replace(&mut failing, true) {
+                        changes(cluster, &graph, &led, &change).failed(&error);
                         tracing::warn!(graph_id = graph.as_str(), %error, "the in-sync set cannot be changed; retrying");
                     }
                 }
             }
         }
         leading.serve(&graph, &led);
+        let limited = Arc::clone(&led);
+        let _ = tokio::task::spawn_blocking(move || limited.limit_retained()).await;
         // A write that no replica can confirm must not hold up a shutdown.
         if service.is_draining()
             && !commits.accepts_writes()
@@ -251,6 +285,33 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaA
         tokio::time::sleep(EVERY).await;
     }
     led.commits().end();
+}
+
+/// What `change` does, for its audit event.
+fn reason(change: &Change) -> String {
+    let node = change.node.as_str();
+    if change.joins {
+        format!("replica {node} has the whole log and joined the in-sync set")
+    } else {
+        format!("replica {node} lagged or lost its copy and left the in-sync set")
+    }
+}
+
+/// The audit event of `change`.
+fn changes<'a>(
+    cluster: &'a ClusterNode,
+    graph: &GraphId,
+    led: &Led,
+    change: &Change,
+) -> audit::Event<'a> {
+    let kind = if change.joins {
+        audit::Kind::ReplicaJoin
+    } else {
+        audit::Kind::ReplicaLeave
+    };
+    audit::Event::new(kind, cluster)
+        .graph(graph.as_str())
+        .epoch(led.commits().epoch())
 }
 
 /// Sends `change` to etcd, and takes in the set that etcd holds. `false` if
@@ -278,13 +339,9 @@ async fn apply(
     match sent.await {
         Ok(entry) => {
             led.commits().observe(in_sync(&entry));
-            let (node, joined) = (change.node.as_str(), change.joins);
-            tracing::info!(
-                graph_id = graph.as_str(),
-                node,
-                joined,
-                "the in-sync set changed"
-            );
+            changes(cluster, graph, led, change)
+                .revision(entry.revision)
+                .applied(&reason(change));
             Ok(true)
         }
         // An earlier answer was lost, or something else in the entry changed.
@@ -296,7 +353,13 @@ async fn apply(
             let Some(entry) = entry.filter(ours) else {
                 return Ok(false);
             };
-            led.commits().observe(in_sync(&entry));
+            let held = in_sync(&entry);
+            if held.members == change.members {
+                changes(cluster, graph, led, change)
+                    .revision(entry.revision)
+                    .applied(&reason(change));
+            }
+            led.commits().observe(held);
             Ok(true)
         }
         // Refused at the revision that the change compares: the claim or the

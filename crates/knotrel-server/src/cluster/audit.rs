@@ -4,7 +4,8 @@
 //! [`TARGET`] log target, at level INFO, for each control-plane transition
 //! it performs or refuses: registration, lease loss and revocation, claims,
 //! creations and deletions, the steps of a planned move, drains,
-//! adoptions, what the etcd authentication probe finds, and requests the
+//! adoptions, a replica that joins or leaves an in-sync set, writes refused
+//! because the replicas lag, what the etcd authentication probe finds, and requests the
 //! internal listener refuses because the client's certificate does not
 //! identify the node they need (internal mutual TLS, ADR 0034). The actor is
 //! the node's etcd identity (its node identifier). This is independent of
@@ -58,11 +59,15 @@ pub(crate) enum Kind {
     EtcdAuthRefused,
     InternalPeerRefused,
     Excluded,
+    ReplicaJoin,
+    ReplicaLeave,
+    ReplicationLag,
+    ReplicationLagEnd,
 }
 
 impl Kind {
     /// Every event name.
-    pub(crate) const ALL: [Self; 24] = [
+    pub(crate) const ALL: [Self; 28] = [
         Self::Register,
         Self::LeaseLost,
         Self::LeaseRevoked,
@@ -87,6 +92,10 @@ impl Kind {
         Self::EtcdAuthRefused,
         Self::InternalPeerRefused,
         Self::Excluded,
+        Self::ReplicaJoin,
+        Self::ReplicaLeave,
+        Self::ReplicationLag,
+        Self::ReplicationLagEnd,
     ];
 
     /// The `event` field and label value.
@@ -116,6 +125,10 @@ impl Kind {
             Self::EtcdAuthRefused => "etcd_auth_refused",
             Self::InternalPeerRefused => "internal_peer_refused",
             Self::Excluded => "excluded",
+            Self::ReplicaJoin => "replica_join",
+            Self::ReplicaLeave => "replica_leave",
+            Self::ReplicationLag => "replication_lag",
+            Self::ReplicationLagEnd => "replication_lag_end",
         }
     }
 }

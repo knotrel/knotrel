@@ -2352,6 +2352,8 @@ export interface components {
      *       released. Nothing was created.
      *     - `release_refused` (409): new in 1.9: the release of a copy is refused; the message says
      *       why. Nothing was created.
+     *     - `replication_lagging` (503): new in 1.9: the replicas of a graph are too far behind its
+     *       leader; nothing was applied. No graph can be replicated yet, so no answer carries it.
      *     - `replication_unavailable` (503): new in 1.9: too few nodes of a replicated graph are in
      *       sync; nothing was applied. No graph can be replicated yet, so no answer carries it.
      *     - `move_refused` (409): a requested move, or its withdrawal, is refused; the message says
@@ -2430,6 +2432,7 @@ export interface components {
       | 'precondition_failed'
       | 'rate_limited'
       | 'release_refused'
+      | 'replication_lagging'
       | 'replication_unavailable'
       | 'request_timeout'
       | 'self_loop'

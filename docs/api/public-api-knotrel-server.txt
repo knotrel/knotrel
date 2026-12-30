@@ -48,6 +48,7 @@ pub fn knotrel_server::ClusterSettings::internal_listen(&self) -> core::net::soc
 pub fn knotrel_server::ClusterSettings::internal_tls(&self) -> knotrel_server::InternalTlsMode
 pub fn knotrel_server::ClusterSettings::new(node_id: &str, advertise_url: &str, internal_listen: core::net::socket_addr::SocketAddr) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::node_id(&self) -> &str
+pub fn knotrel_server::ClusterSettings::replication_limits(&self) -> knotrel_server::ReplicationLimits
 pub fn knotrel_server::ClusterSettings::signing_key_file(&self) -> core::option::Option<&std::path::Path>
 pub fn knotrel_server::ClusterSettings::tenant_max_graphs(&self) -> core::option::Option<u64>
 pub fn knotrel_server::ClusterSettings::with_anti_affinity(self, anti_affinity: knotrel_server::AntiAffinity) -> Self
@@ -58,6 +59,7 @@ pub fn knotrel_server::ClusterSettings::with_etcd_auth(self, mode: knotrel_serve
 pub fn knotrel_server::ClusterSettings::with_etcd_max_txn_ops(self, max_txn_ops: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::with_internal_advertise_url(self, url: &str) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::with_internal_mutual_tls(self, ca_file: impl core::convert::Into<std::path::PathBuf>, cert_file: impl core::convert::Into<std::path::PathBuf>, key_file: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::ClusterSettings::with_replication_limits(self, limits: knotrel_server::ReplicationLimits) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::with_signing_key_file(self, path: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::with_tenant_max_graphs(self, limit: u64) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub struct knotrel_server::ConfigError(_);
@@ -176,6 +178,27 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_server::Phase
 pub knotrel_server::Phase::Draining = 2
 pub knotrel_server::Phase::Ready = 1
 pub knotrel_server::Phase::Starting = 0
+pub struct knotrel_server::ReplicationLimits
+impl core::clone::Clone for knotrel_server::ReplicationLimits
+impl core::clone::TrivialClone for knotrel_server::ReplicationLimits
+impl core::cmp::Eq for knotrel_server::ReplicationLimits
+impl core::cmp::PartialEq for knotrel_server::ReplicationLimits
+impl core::default::Default for knotrel_server::ReplicationLimits
+impl core::fmt::Debug for knotrel_server::ReplicationLimits
+impl core::marker::Copy for knotrel_server::ReplicationLimits
+impl core::marker::Freeze for knotrel_server::ReplicationLimits
+impl core::marker::Send for knotrel_server::ReplicationLimits
+impl core::marker::StructuralPartialEq for knotrel_server::ReplicationLimits
+impl core::marker::Sync for knotrel_server::ReplicationLimits
+impl core::marker::Unpin for knotrel_server::ReplicationLimits
+impl core::marker::UnsafeUnpin for knotrel_server::ReplicationLimits
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::ReplicationLimits
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::ReplicationLimits
+pub knotrel_server::ReplicationLimits::lag_timeout: core::time::Duration
+pub knotrel_server::ReplicationLimits::max_lag: core::time::Duration
+pub knotrel_server::ReplicationLimits::max_lag_bytes: u64
+pub knotrel_server::ReplicationLimits::max_lag_records: u64
+pub knotrel_server::ReplicationLimits::max_retained_bytes: u64
 pub struct knotrel_server::ServerConfig { /* private fields */ }
 impl core::clone::Clone for knotrel_server::ServerConfig
 impl core::default::Default for knotrel_server::ServerConfig

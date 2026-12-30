@@ -3,18 +3,22 @@
 //! and for the replicas' fetches.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use knotrel_cluster::{ClusterNodeId, Epoch};
 use knotrel_runtime::{CommitGate, Wait, Waiting};
-use knotrel_storage::wal::{CommitPosition, EpochHistory};
+use knotrel_storage::wal::{CommitPosition, EpochHistory, LogStore, WalError};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 
 use super::CopyId;
+use super::lag::Lag;
 #[cfg(test)]
 use super::leader::ChangeRefused;
 use super::leader::{Change, Fetch, FetchDecision, InSyncSet, Leader, StillMember};
+use crate::ReplicationLimits;
 
 /// How often a waiting commit checks the claim and refuses the writes queued
 /// behind it. A confirmation wakes it at once.
@@ -38,6 +42,23 @@ pub(crate) struct Commits {
     /// Signalled when the commit position may have moved, or at the end.
     moved: Condvar,
     progress: watch::Sender<Progress>,
+    /// At level `leader`, what no replica has. Separate from `state`: a sync
+    /// reads the log for it.
+    lag: Option<LagOf>,
+    /// A write was refused for lag, and no audit event tells it yet.
+    refused: AtomicBool,
+}
+
+/// The lag of the replicas behind `log`.
+struct LagOf {
+    log: Arc<dyn LogStore>,
+    lag: Mutex<Lag>,
+}
+
+impl std::fmt::Debug for LagOf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.lag.lock().fmt(f)
+    }
 }
 
 #[derive(Debug)]
@@ -78,7 +99,47 @@ impl Commits {
             }),
             moved: Condvar::new(),
             progress: watch::Sender::new(Progress { synced, commit }),
+            lag: None,
+            refused: AtomicBool::new(false),
         }
+    }
+
+    /// Refuses writes while no replica has the newest records of `log` within
+    /// `limits`: for level `leader`, whose commits wait for no replica.
+    ///
+    /// # Errors
+    ///
+    /// The log cannot be read.
+    pub(super) fn limited(
+        mut self,
+        limits: ReplicationLimits,
+        log: Arc<dyn LogStore>,
+    ) -> Result<Self, WalError> {
+        let lag = Mutex::new(Lag::new(limits, log.as_ref())?);
+        self.lag = Some(LagOf { log, lag });
+        Ok(self)
+    }
+
+    /// Whether a new write must be refused, because what no replica has is
+    /// at a limit. Remembers a refusal for [`Commits::take_refused`].
+    pub(super) fn refuses_for_lag(&self) -> bool {
+        let refuses = self.is_lagging();
+        if refuses {
+            self.refused.store(true, Ordering::Relaxed);
+        }
+        refuses
+    }
+
+    /// Whether what no replica has is at a limit.
+    pub(super) fn is_lagging(&self) -> bool {
+        self.lag
+            .as_ref()
+            .is_some_and(|of| of.lag.lock().at_limit(Instant::now()))
+    }
+
+    /// Whether a write was refused for lag since the last call.
+    pub(super) fn take_refused(&self) -> bool {
+        self.refused.swap(false, Ordering::Relaxed)
     }
 
     /// The epoch in which the node leads.
@@ -128,6 +189,10 @@ impl Commits {
             };
             let heard = Heard { caught_up, at, end };
             state.heard.insert(fetch.node.clone(), heard);
+            drop(state);
+            if let Some(of) = &self.lag {
+                of.lag.lock().confirmed(fetch.end);
+            }
         }
         decision
     }
@@ -217,6 +282,12 @@ impl CommitGate for Commits {
     }
 
     fn commit(&self, end: CommitPosition, waiting: &mut Waiting<'_>) -> bool {
+        if let Some(of) = &self.lag
+            && let Err(error) = of.lag.lock().synced(of.log.as_ref(), Instant::now())
+        {
+            // The log failed, and the graph with it at its next write.
+            tracing::error!(%error, "the lag of the replicas cannot be measured");
+        }
         self.with(|leader| leader.synced(end));
         // After the lock: a fetch must find the records it is woken for.
         self.progress

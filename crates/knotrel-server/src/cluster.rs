@@ -562,6 +562,7 @@ struct Inner {
     tenant_max_graphs: Option<u64>,
     /// `KNOTREL_CLUSTER_ANTI_AFFINITY`, applied by each placement.
     anti_affinity: crate::AntiAffinity,
+    replication_limits: crate::ReplicationLimits,
     runtime: Runtime<GraphState>,
     /// The lease and claims, shared with the runtime's fencing. Kept apart
     /// from the node so the runtime never holds the node (and through it
@@ -752,6 +753,7 @@ impl ClusterNode {
                 cutover: settings.cutover_timeout(),
                 tenant_max_graphs: settings.tenant_max_graphs(),
                 anti_affinity: settings.anti_affinity(),
+                replication_limits: settings.replication_limits(),
                 runtime,
                 state: Arc::new(Ownerships {
                     lease: Mutex::new(LeaseState::None),
@@ -1366,6 +1368,11 @@ impl ClusterNode {
     /// The current instant on the lease clock.
     pub(crate) fn now(&self) -> Instant {
         self.inner.link.clock.now()
+    }
+
+    /// How far the replicas of the graphs this node leads may fall behind.
+    pub(crate) fn replication_limits(&self) -> &crate::ReplicationLimits {
+        &self.inner.replication_limits
     }
 
     /// The replicated graphs this node leads (ADR 0056).
@@ -2539,6 +2546,26 @@ pub(crate) fn unreplicated() -> Response {
     response
 }
 
+/// 503 `replication_lagging` with `Retry-After`: no replica has the newest
+/// writes of the graph, up to a limit, and nothing was applied ([ADR 0039]
+/// decision 6).
+///
+/// [ADR 0039]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0039-replication-acknowledgement-levels.md
+pub(crate) fn lagging() -> Response {
+    let mut response = error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::ReplicationLagging,
+        "the replicas of the graph are too far behind and nothing was applied; retry after \
+         Retry-After"
+            .into(),
+    );
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        retry_after(Duration::from_secs(1)),
+    );
+    response
+}
+
 /// The body of a 421 `graph_not_owned` answer: the usual error body and the
 /// owner hint.
 #[derive(serde::Serialize)]
@@ -3277,6 +3304,10 @@ mod node_tests {
             (
                 crate::service::ClusterRefusal::CommitUnconfirmed,
                 "commit_unconfirmed",
+            ),
+            (
+                crate::service::ClusterRefusal::Lagging,
+                "replication_lagging",
             ),
             (
                 crate::service::ClusterRefusal::Unreplicated,
