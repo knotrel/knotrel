@@ -1,0 +1,963 @@
+//! Replicated graphs under faults, with real processes: three nodes, their
+//! three-member etcd, and a proxy on every link between them (ADR 0038,
+//! Verification).
+//!
+//! Clients write and read one graph all the time, each write under an
+//! idempotency key that is retried until it is answered. Meanwhile a schedule
+//! kills, pauses or cuts off nodes, and does what an operator would: it
+//! promotes a replica or moves the graph. At the end every process runs again
+//! and the graph takes writes. Then the history of what the clients saw must be
+//! linearizable (`src/replication/checker.rs`): no acknowledged write lost, no
+//! write seen and then lost, none applied twice, no two owners.
+//!
+//! Ignored by default: `scripts/etcd-layout2-check.sh` starts the etcd and runs
+//! it. `TEST_REPLICATION_ROUNDS` repeats each schedule (default 1).
+
+#![cfg(all(unix, feature = "test-support"))]
+
+#[path = "../src/replication/checker.rs"]
+mod checker;
+
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use checker::{Call, Operation, linearizable};
+use serde_json::{Value, json};
+
+/// The writes of one history: the checker takes at most 128 operations.
+const WRITES: u32 = 40;
+/// The reads of one history.
+const READS: u32 = 40;
+const WRITERS: u32 = 3;
+/// How long a node, a promotion or the graph may take to come back: more than
+/// a lease and the pauses between attempts.
+const PATIENCE: Duration = Duration::from_secs(90);
+
+// ----- Links ------------------------------------------------------------------
+
+/// A TCP proxy. While it is cut, bytes and new connections wait, as on a
+/// network that drops packets; once it is whole again they arrive late.
+struct Link {
+    address: SocketAddr,
+    cut: Arc<AtomicBool>,
+}
+
+impl Link {
+    fn to(target: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let cut = Arc::new(AtomicBool::new(false));
+        let state = Arc::clone(&cut);
+        // Ends with the test's process.
+        std::thread::spawn(move || {
+            for client in listener.incoming().filter_map(Result::ok) {
+                let cut = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    wait_whole(&cut);
+                    let Ok(server) = TcpStream::connect(target) else {
+                        return;
+                    };
+                    let pairs = (client.try_clone(), server.try_clone());
+                    let (Ok(from), Ok(to)) = pairs else {
+                        return;
+                    };
+                    let back = Arc::clone(&cut);
+                    std::thread::spawn(move || copy(server, client, &back));
+                    copy(from, to, &cut);
+                });
+            }
+        });
+        Self { address, cut }
+    }
+
+    fn cut(&self, cut: bool) {
+        self.cut.store(cut, Ordering::SeqCst);
+    }
+}
+
+fn wait_whole(cut: &AtomicBool) {
+    while cut.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn copy(mut from: TcpStream, mut to: TcpStream, cut: &AtomicBool) {
+    let mut buffer = [0; 1 << 16];
+    while let Ok(read @ 1..) = from.read(&mut buffer) {
+        wait_whole(cut);
+        if to.write_all(&buffer[..read]).is_err() {
+            break;
+        }
+    }
+    let _ = from.shutdown(std::net::Shutdown::Both);
+    let _ = to.shutdown(std::net::Shutdown::Both);
+}
+
+// ----- Processes ----------------------------------------------------------------
+
+/// The settings that the script exports.
+struct Etcd {
+    endpoints: Vec<SocketAddr>,
+    ca: String,
+    cert: String,
+    key: String,
+    /// The internal certificates of the nodes.
+    internal: PathBuf,
+}
+
+impl Etcd {
+    fn read() -> Option<Self> {
+        let var = |name: &str| std::env::var(format!("KNOTREL_TEST_L2_{name}")).ok();
+        let Some(endpoints) = var("ENDPOINTS") else {
+            assert!(var("REQUIRED").is_none(), "the etcd settings are missing");
+            return None;
+        };
+        let address = |url: &str| url.trim_start_matches("https://").parse().unwrap();
+        Some(Self {
+            endpoints: endpoints.split(',').map(address).collect(),
+            ca: var("CA")?,
+            cert: var("CERT")?,
+            key: var("KEY")?,
+            internal: PathBuf::from(var("HOOKS")?).join("internal"),
+        })
+    }
+}
+
+fn server() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_knotrel-server"));
+    // The server refuses `KNOTREL_*` variables that it does not know.
+    command.env_clear();
+    if let Ok(value) = std::env::var("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", value);
+    }
+    command
+}
+
+struct Node {
+    name: String,
+    http: SocketAddr,
+    /// To each etcd member.
+    etcd: Vec<Link>,
+    /// From the other nodes to this one: replicas fetch from the owner.
+    peers: Link,
+    settings: Vec<(&'static str, String)>,
+    data: PathBuf,
+    log: PathBuf,
+    process: Option<Child>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+impl Node {
+    /// Starts it as on a disk with room for `more` bytes at the end of its
+    /// newest log file: a write beyond them fails, and so does any file larger
+    /// than that.
+    fn start_with_room_for(&mut self, more: u64) {
+        assert!(self.process.is_none());
+        let newest = files(&self.data)
+            .into_iter()
+            .filter(|path| path.extension().is_some_and(|kind| kind == "knrw"))
+            .max()
+            .unwrap();
+        let blocks = (newest.metadata().unwrap().len() + more).div_ceil(512);
+        // Ignored, the signal of a write beyond the limit leaves an error.
+        // The log goes nowhere: the limit is for every file.
+        let run = "trap '' XFSZ; ulimit -f \"$1\"; exec \"$2\"";
+        let mut command = Command::new("/bin/sh");
+        command.env_clear();
+        command.envs(self.settings.iter().map(|(name, value)| (name, value)));
+        let binary = env!("CARGO_BIN_EXE_knotrel-server");
+        command.args(["-c", run, "sh", &blocks.to_string(), binary]);
+        self.process = Some(command.stdout(Stdio::null()).spawn().unwrap());
+    }
+
+    fn start(&mut self) {
+        assert!(self.process.is_none());
+        let log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&self.log);
+        let mut command = server();
+        command.envs(self.settings.iter().map(|(name, value)| (name, value)));
+        let command = command.stdout(log.unwrap()).stderr(Stdio::inherit());
+        self.process = Some(command.spawn().unwrap());
+    }
+
+    fn runs(&mut self) -> bool {
+        let process = self.process.as_mut().unwrap();
+        process.try_wait().unwrap().is_none()
+    }
+
+    fn signal(&self, signal: &str) {
+        let id = self.process.as_ref().unwrap().id().to_string();
+        let sent = Command::new("kill").args([signal, &id]).status().unwrap();
+        assert!(sent.success());
+    }
+
+    /// `SIGKILL`, also if it is paused.
+    fn kill(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+    }
+
+    fn cut_etcd(&self, cut: bool) {
+        self.etcd.iter().for_each(|link| link.cut(cut));
+    }
+
+    fn ask(&self, method: &str, path: &str, body: &Value) -> Option<(u16, Value)> {
+        let body = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
+        let answer = request(self.http, method, path, "", &body)?;
+        Some((answer.status, answer.body))
+    }
+}
+
+struct Answer {
+    status: u16,
+    /// The graph's version after the request.
+    version: Option<u64>,
+    body: Value,
+    text: String,
+}
+
+/// One request on a connection of its own; `None` without an answer.
+fn request(address: SocketAddr, method: &str, path: &str, key: &str, body: &str) -> Option<Answer> {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(4))).ok()?;
+    let key = match key {
+        "" => String::new(),
+        key => format!("idempotency-key: {key}\r\n"),
+    };
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nhost: knotrel\r\nconnection: close\r\n{key}\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).ok()?;
+    stream.write_all(body.as_bytes()).ok()?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let status = line.split(' ').nth(1)?.parse().ok()?;
+    let (mut length, mut version) = (0, None);
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let header = line.trim_end().to_ascii_lowercase();
+        if header.is_empty() {
+            break;
+        }
+        if let Some(value) = header.strip_prefix("content-length:") {
+            length = value.trim().parse().ok()?;
+        } else if let Some(value) = header.strip_prefix("x-knotrel-state-version:") {
+            version = value.trim().parse().ok();
+        }
+    }
+    let mut answer = vec![0; length];
+    reader.read_exact(&mut answer).ok()?;
+    Some(Answer {
+        status,
+        version,
+        body: serde_json::from_slice(&answer).unwrap_or_default(),
+        text: String::from_utf8_lossy(&answer).into_owned(),
+    })
+}
+
+/// Every file under `dir`.
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.append(&mut files(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// Waits for `attempt` to give something.
+#[track_caller]
+fn until<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(value) = attempt() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "not within {PATIENCE:?}: {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// ----- The cluster ----------------------------------------------------------------
+
+struct Cluster {
+    etcd: Etcd,
+    dir: PathBuf,
+    nodes: Vec<Node>,
+    graph: String,
+}
+
+impl Cluster {
+    /// Three nodes, and a graph on the first with `replicas` replicas at level
+    /// `ack` and a vertex for each end of each write.
+    fn start(name: &str, replicas: u32, ack: &str) -> Option<Self> {
+        let etcd = Etcd::read()?;
+        let dir =
+            std::env::temp_dir().join(format!("knotrel-faults-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("root");
+        std::fs::write(&root, "root-test-password").unwrap();
+        let mut config = knotrel_cluster::EtcdConfig::new(
+            etcd.endpoints
+                .iter()
+                .map(|address| format!("https://{address}"))
+                .collect(),
+            &etcd.ca,
+            &etcd.cert,
+            &etcd.key,
+        );
+        config.request_timeout = Duration::from_secs(5);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let reset = knotrel_cluster::Layout2Operator::reset(config, &root, 128, 9);
+        drop(runtime.block_on(reset).expect("resets etcd"));
+
+        let mut cluster = Self {
+            etcd,
+            dir,
+            nodes: Vec::new(),
+            graph: String::new(),
+        };
+        for name in ["n1", "n2", "n3"] {
+            let node = cluster.provision(name);
+            cluster.nodes.push(node);
+        }
+        for node in &mut cluster.nodes {
+            node.start();
+        }
+        for node in &mut cluster.nodes {
+            until("a node is ready", || {
+                assert!(node.runs(), "a node exited");
+                node.ask("GET", "/ready", &Value::Null)
+                    .filter(|(status, _)| *status == 200)
+            });
+        }
+        let first = &cluster.nodes[0];
+        cluster.graph = until("the graph is created", || {
+            let (status, body) = first.ask("POST", "/v1/graphs", &json!({"mode": "durable"}))?;
+            (status == 201).then(|| body["id"].as_str().unwrap().to_owned())
+        });
+        let vertices: Vec<_> = (0..2 * (WRITES + 1))
+            .map(|node| json!({"op": "add_node", "node": node.to_string()}))
+            .collect();
+        let (status, body) = first
+            .ask(
+                "POST",
+                &cluster.path("/batch"),
+                &json!({"operations": vertices}),
+            )
+            .unwrap();
+        assert_eq!(status, 200, "{body}");
+        let setting = json!({"replication": {"replicas": replicas, "ack": ack}});
+        until("replication is on", || {
+            let (status, _) = first.ask("PATCH", &cluster.path(""), &setting)?;
+            (status == 200).then_some(())
+        });
+        let members = usize::try_from(replicas).unwrap() + 1;
+        until("the replicas are in sync", || {
+            (cluster.in_sync(0)?.len() == members).then_some(())
+        });
+        Some(cluster)
+    }
+
+    fn path(&self, rest: &str) -> String {
+        format!("/v1/graphs/{}{rest}", self.graph)
+    }
+
+    fn admin(&self, rest: &str) -> String {
+        format!("/v1/cluster/graphs/{}{rest}", self.graph)
+    }
+
+    /// Runs `knotrel-server cluster …` as the operator.
+    fn operator(&self, args: &[&str]) -> Result<String, String> {
+        let endpoints = self.etcd.endpoints.iter();
+        let endpoints = endpoints.map(|address| format!("https://{address}"));
+        let output = server()
+            .arg("cluster")
+            .args(args)
+            .env(
+                "KNOTREL_CLUSTER_ETCD_ENDPOINTS",
+                endpoints.collect::<Vec<_>>().join(","),
+            )
+            .env("KNOTREL_CLUSTER_ETCD_CA_FILE", &self.etcd.ca)
+            .env("KNOTREL_OPERATOR_ETCD_CERT_FILE", &self.etcd.cert)
+            .env("KNOTREL_OPERATOR_ETCD_KEY_FILE", &self.etcd.key)
+            .env("KNOTREL_OPERATOR_ETCD_PASSWORD_FILE", self.dir.join("root"))
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        if output.status.success() {
+            Ok(text(&output.stdout))
+        } else {
+            Err(text(&output.stderr))
+        }
+    }
+
+    fn provision(&self, name: &str) -> Node {
+        let key = self.dir.join(format!("{name}.key"));
+        let password = self.dir.join(format!("{name}.password"));
+        std::fs::write(&password, format!("{name}-password")).unwrap();
+        let shown = |path: &Path| path.to_str().unwrap().to_owned();
+        let generated = self.operator(&["generate-key", &shown(&key)]).unwrap();
+        let public = generated
+            .lines()
+            .find_map(|line| line.strip_prefix("public_key: "))
+            .unwrap();
+        let file = shown(&password);
+        let args = ["provision", name, "--password-file", &file, "--public-key"];
+        self.operator(&[&args[..], &[public]].concat()).unwrap();
+
+        let free = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let (http, internal) = (free(), free());
+        let peers = Link::to(internal);
+        let etcd: Vec<_> = self.etcd.endpoints.iter().map(|to| Link::to(*to)).collect();
+        let endpoints: Vec<_> = etcd
+            .iter()
+            .map(|link| format!("https://{}", link.address))
+            .collect();
+        let certificate = |file: &str| shown(&self.etcd.internal.join(file));
+        let settings = vec![
+            ("KNOTREL_ADDR", http.to_string()),
+            ("KNOTREL_DATA_DIR", shown(&self.dir.join(name))),
+            ("KNOTREL_REQUEST_TIMEOUT_MS", "2000".into()),
+            ("KNOTREL_CLUSTER", "true".into()),
+            ("KNOTREL_STORAGE_FORMAT_UPGRADE", "true".into()),
+            ("KNOTREL_CLUSTER_NODE_ID", name.into()),
+            ("KNOTREL_CLUSTER_ADVERTISE_URL", format!("http://{http}")),
+            ("KNOTREL_CLUSTER_INTERNAL_LISTEN", internal.to_string()),
+            (
+                "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL",
+                format!("https://{name}.localhost:{}", peers.address.port()),
+            ),
+            ("KNOTREL_CLUSTER_INTERNAL_TLS", "mutual".into()),
+            ("KNOTREL_CLUSTER_INTERNAL_CA_FILE", certificate("ca.pem")),
+            (
+                "KNOTREL_CLUSTER_INTERNAL_CERT_FILE",
+                certificate(&format!("{name}.pem")),
+            ),
+            (
+                "KNOTREL_CLUSTER_INTERNAL_KEY_FILE",
+                certificate(&format!("{name}-key.pem")),
+            ),
+            ("KNOTREL_CLUSTER_ETCD_ENDPOINTS", endpoints.join(",")),
+            ("KNOTREL_CLUSTER_ETCD_CA_FILE", self.etcd.ca.clone()),
+            ("KNOTREL_CLUSTER_ETCD_CERT_FILE", self.etcd.cert.clone()),
+            ("KNOTREL_CLUSTER_ETCD_KEY_FILE", self.etcd.key.clone()),
+            ("KNOTREL_CLUSTER_ETCD_AUTH", "password".into()),
+            ("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", file),
+            ("KNOTREL_CLUSTER_SIGNING_KEY_FILE", shown(&key)),
+            ("KNOTREL_METRICS_ENABLED", "true".into()),
+            ("RUST_LOG", "info".into()),
+            ("NO_COLOR", "1".into()),
+        ];
+        Node {
+            name: name.into(),
+            http,
+            etcd,
+            peers,
+            settings,
+            data: self.dir.join(name),
+            log: self.dir.join(format!("{name}.log")),
+            process: None,
+        }
+    }
+
+    /// What node `on` knows of the graph.
+    fn seen(&self, on: usize) -> Option<Value> {
+        let (status, body) = self.nodes[on].ask("GET", &self.admin(""), &Value::Null)?;
+        (status == 200).then_some(body)
+    }
+
+    fn in_sync(&self, on: usize) -> Option<Vec<String>> {
+        let seen = self.seen(on)?;
+        let members = seen["replication"]["in_sync"].as_array()?.iter();
+        Some(members.map(|name| name.as_str().unwrap().into()).collect())
+    }
+
+    /// Makes node `to` the owner, as an operator does once the owner is lost.
+    fn promote(&self, to: usize) {
+        let answer = self.promote_with(to, &["--yes"], false);
+        assert_eq!(answer["data_loss_possible"], false);
+    }
+
+    fn promote_with(&self, to: usize, consent: &[&str], accept_data_loss: bool) -> Value {
+        let name = self.nodes[to].name.clone();
+        let mut refusals = BTreeSet::new();
+        let answer = until("a promotion", || {
+            let assigned = [&["assign-promotion", &self.graph, &name], consent].concat();
+            let assigned = self.operator(&assigned);
+            if let Err(reason) = assigned {
+                // The owner's lease has not ended yet, or `to` is not in sync.
+                refusals.insert(reason);
+                return None;
+            }
+            let epoch = self.seen(to)?["epoch"].clone();
+            let body = json!({
+                "node": name,
+                "expected_epoch": epoch,
+                "accept_data_loss": accept_data_loss,
+            });
+            let (status, body) = self.nodes[to].ask("POST", &self.admin("/promote"), &body)?;
+            eprintln!("promote {name}: {status} {body}");
+            (status == 200).then_some(body)
+        });
+        eprintln!("refused before: {refusals:?}");
+        answer
+    }
+
+    /// Asks for a switchover from node `from` to node `to`.
+    fn hand_over(&self, from: usize, to: usize) {
+        let body = json!({"destination": self.nodes[to].name});
+        until("a move request", || {
+            let (status, body) = self.nodes[from].ask("POST", &self.admin("/move"), &body)?;
+            eprintln!("move: {status} {body}");
+            (status < 300).then_some(())
+        });
+    }
+
+    fn owned_by(&self, on: usize, name: &str) {
+        until("the new owner", || {
+            (self.seen(on)?["owner"] == name).then_some(())
+        });
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        self.nodes.iter_mut().for_each(Node::kill);
+        if std::thread::panicking() {
+            for node in &self.nodes {
+                let log = std::fs::read_to_string(&node.log).unwrap_or_default();
+                let lines: Vec<_> = log.lines().collect();
+                eprintln!("## the end of the log of {}", node.name);
+                for line in &lines[lines.len().saturating_sub(60)..] {
+                    eprintln!("{line}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+// ----- Clients ----------------------------------------------------------------------
+
+/// The answers that say that nothing was applied (docs/http-api.md).
+const NO_EFFECT: [&str; 7] = [
+    "graph_not_owned",
+    "graph_owner_unavailable",
+    "graph_moving",
+    "graph_loading",
+    "replication_unavailable",
+    "replication_lagging",
+    "busy",
+];
+
+struct Clients {
+    addresses: Vec<SocketAddr>,
+    path: String,
+    /// The version before the first write.
+    base: u64,
+    began: Instant,
+    history: Mutex<Vec<Operation>>,
+    next: AtomicU32,
+    /// Set when the schedule is over: the clients go on without pauses.
+    over: AtomicBool,
+}
+
+impl Clients {
+    fn new(cluster: &Cluster) -> Self {
+        let (_, stats) = cluster.nodes[0]
+            .ask("GET", &cluster.path("/stats"), &Value::Null)
+            .unwrap();
+        Self {
+            addresses: cluster.nodes.iter().map(|node| node.http).collect(),
+            path: cluster.path(""),
+            base: stats["state_version"].as_str().unwrap().parse().unwrap(),
+            began: Instant::now(),
+            history: Mutex::default(),
+            next: AtomicU32::new(0),
+            over: AtomicBool::new(false),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        u64::try_from(self.began.elapsed().as_micros()).unwrap()
+    }
+
+    /// How many writes there were after the request.
+    fn position(&self, answer: &Answer) -> usize {
+        usize::try_from(answer.version.unwrap() - self.base).unwrap()
+    }
+
+    fn pause(&self, during: Duration) {
+        if !self.over.load(Ordering::SeqCst) {
+            std::thread::sleep(during);
+        }
+    }
+
+    /// Each write is a new edge, retried under its key until it is answered.
+    fn write(&self) {
+        loop {
+            let key = self.next.fetch_add(1, Ordering::SeqCst);
+            if key >= WRITES {
+                return;
+            }
+            let (source, target) = ((2 * key).to_string(), (2 * key + 1).to_string());
+            let body = json!({"op": "link", "source": source, "target": target}).to_string();
+            let path = format!("{}/operations", self.path);
+            let deadline = Instant::now() + 2 * PATIENCE;
+            // The first attempt whose outcome is unknown: the later ones are the
+            // same write.
+            let mut unknown = None;
+            let mut nodes = self.addresses.iter().cycle();
+            loop {
+                let began = self.now();
+                let answer = request(
+                    *nodes.next().unwrap(),
+                    "POST",
+                    &path,
+                    &format!("write-{key}"),
+                    &body,
+                );
+                let ended = self.now();
+                if let Some(answer) = answer.as_ref().filter(|answer| answer.status == 200) {
+                    assert_eq!(answer.body["changed"], true, "{}", answer.body);
+                    let answer = Some(self.position(answer));
+                    let mut history = self.history.lock().unwrap();
+                    if let Some(began) = unknown {
+                        history.push(Operation {
+                            call: Call::Write { key, answer: None },
+                            began,
+                            ended: None,
+                        });
+                    }
+                    history.push(Operation {
+                        call: Call::Write { key, answer },
+                        began,
+                        ended: Some(ended),
+                    });
+                    break;
+                }
+                let refused = answer
+                    .as_ref()
+                    .and_then(|answer| answer.body["code"].as_str());
+                if !refused.is_some_and(|code| NO_EFFECT.contains(&code)) {
+                    unknown.get_or_insert(began);
+                }
+                assert!(Instant::now() < deadline, "write {key}: {refused:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            self.pause(Duration::from_millis(250));
+        }
+    }
+
+    /// Each read asks for every edge at once.
+    fn read(&self) {
+        let queries: Vec<_> = (0..WRITES)
+            .map(|key| {
+                let (source, target) = ((2 * key).to_string(), (2 * key + 1).to_string());
+                json!({"op": "connected", "source": source, "target": target})
+            })
+            .collect();
+        let body = json!({ "operations": queries }).to_string();
+        let path = format!("{}/batch", self.path);
+        let mut nodes = self.addresses.iter().cycle();
+        let deadline = Instant::now() + 2 * PATIENCE;
+        let mut done = 0;
+        while done < READS {
+            let began = self.now();
+            let answer = request(*nodes.next().unwrap(), "POST", &path, "", &body);
+            let ended = self.now();
+            let Some(answer) = answer.filter(|answer| answer.status == 200) else {
+                assert!(Instant::now() < deadline, "the reads get no answer");
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            let results = answer.body["results"].as_array().unwrap();
+            let edges: BTreeSet<u32> = (0..WRITES)
+                .zip(results)
+                .filter(|(_, result)| result["connected"] == true)
+                .map(|(key, _)| key)
+                .collect();
+            assert_eq!(edges.len(), self.position(&answer), "{}", answer.body);
+            self.history.lock().unwrap().push(Operation {
+                call: Call::ReadSet { answer: edges },
+                began,
+                ended: Some(ended),
+            });
+            done += 1;
+            self.pause(Duration::from_millis(500));
+        }
+    }
+}
+
+/// Runs `schedule` on a new cluster with a load, then checks the history.
+fn check(name: &str, replicas: u32, schedule: impl Fn(&mut Cluster, u64)) {
+    let rounds = std::env::var("TEST_REPLICATION_ROUNDS").map_or(1, |n| n.parse().unwrap());
+    for round in 0..rounds {
+        let Some(mut cluster) = Cluster::start(name, replicas, "in_sync") else {
+            return;
+        };
+        let clients = Clients::new(&cluster);
+        std::thread::scope(|scope| {
+            for _ in 0..WRITERS {
+                scope.spawn(|| clients.write());
+            }
+            scope.spawn(|| clients.read());
+            std::thread::sleep(Duration::from_secs(1));
+            schedule(&mut cluster, round);
+            clients.over.store(true, Ordering::SeqCst);
+        });
+        let history = clients.history.into_inner().unwrap();
+        let unknown = history.iter().filter(|op| op.ended.is_none()).count();
+        println!(
+            "{name}, round {round}: {} operations, {unknown} unknown",
+            history.len()
+        );
+        assert!(linearizable(&history), "{name}: {history:#?}");
+        // Every replica is back, and the graph has every write.
+        let members = usize::try_from(replicas).unwrap() + 1;
+        until("every copy is in sync", || {
+            (0..3)
+                .find_map(|on| self::whole(&cluster, on, members))
+                .filter(|whole| *whole)
+        });
+    }
+}
+
+/// Whether node `on` owns the graph with `members` copies in sync; `None` if
+/// it does not own it.
+fn whole(cluster: &Cluster, on: usize, members: usize) -> Option<bool> {
+    let seen = cluster.seen(on)?;
+    (seen["owner"] == cluster.nodes[on].name.as_str())
+        .then(|| cluster.in_sync(on).is_some_and(|set| set.len() == members))
+}
+
+// ----- Schedules -----------------------------------------------------------------------
+
+/// The owner is killed, a replica takes its place, and the old owner returns.
+#[test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+fn a_killed_owner_is_replaced_and_returns() {
+    check("killed", 2, |cluster, _| {
+        cluster.nodes[0].kill();
+        cluster.promote(1);
+        std::thread::sleep(Duration::from_secs(1));
+        cluster.nodes[0].start();
+        std::thread::sleep(Duration::from_secs(3));
+    });
+}
+
+/// The owner is paused for longer than its lease, and goes on after another
+/// node has taken its place: it answers nothing as the owner.
+#[test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+fn a_paused_owner_does_not_go_on_as_the_owner() {
+    check("paused", 1, |cluster, _| {
+        let to = usize::from(cluster.in_sync(0).unwrap().contains(&"n3".to_owned())) + 1;
+        cluster.nodes[0].signal("-STOP");
+        cluster.promote(to);
+        cluster.nodes[0].signal("-CONT");
+        std::thread::sleep(Duration::from_secs(3));
+    });
+}
+
+/// The owner loses etcd but not its replicas and its clients.
+#[test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+fn an_owner_without_etcd_is_replaced() {
+    check("no-etcd", 2, |cluster, _| {
+        cluster.nodes[0].cut_etcd(true);
+        cluster.promote(1);
+        std::thread::sleep(Duration::from_secs(1));
+        cluster.nodes[0].cut_etcd(false);
+        std::thread::sleep(Duration::from_secs(3));
+    });
+}
+
+/// The owner loses its replicas but not etcd: writes stop, and go on after.
+/// The late answers of the cut connections arrive too.
+#[test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+fn an_owner_without_its_replicas_stops_writing() {
+    check("no-replicas", 2, |cluster, _| {
+        for _ in 0..2 {
+            cluster.nodes[0].peers.cut(true);
+            std::thread::sleep(Duration::from_secs(6));
+            cluster.nodes[0].peers.cut(false);
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    });
+}
+
+/// The replicas are killed in turn while the graph is written.
+#[test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+fn replicas_that_crash_come_back() {
+    check("replicas", 2, |cluster, _| {
+        for replica in [1, 2] {
+            cluster.nodes[replica].kill();
+            std::thread::sleep(Duration::from_millis(1500));
+            cluster.nodes[replica].start();
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    });
+}
+
+/// The graph is moved to a replica and back.
+#[test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+fn a_planned_switchover_loses_nothing() {
+    check("switchover", 1, |cluster, _| {
+        let to = usize::from(cluster.in_sync(0).unwrap().contains(&"n3".to_owned())) + 1;
+        let name = cluster.nodes[to].name.clone();
+        cluster.hand_over(0, to);
+        cluster.owned_by(to, &name);
+        until("both copies are in sync", || {
+            (cluster.in_sync(to)?.len() == 2).then_some(())
+        });
+        cluster.hand_over(to, 0);
+        cluster.owned_by(0, "n1");
+    });
+}
+
+/// The owner is killed at some moment of a switchover. It returns: whoever
+/// owns the graph then, serves it.
+#[test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+fn a_crash_during_a_switchover_loses_nothing() {
+    check("switchover-crash", 2, |cluster, round| {
+        cluster.hand_over(0, 1);
+        std::thread::sleep(Duration::from_millis(20 + 97 * round % 1000));
+        cluster.nodes[0].kill();
+        std::thread::sleep(Duration::from_secs(1));
+        cluster.nodes[0].start();
+        std::thread::sleep(Duration::from_secs(5));
+    });
+}
+
+/// A replica's disk is full: it cannot confirm, so it leaves the set and the
+/// graph goes on. With room again it catches up.
+#[test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+fn a_replica_with_a_full_disk_does_not_stop_the_graph() {
+    check("full-replica", 2, |cluster, _| {
+        cluster.nodes[1].kill();
+        cluster.nodes[1].start_with_room_for(400);
+        until("it leaves the set", || {
+            let members = cluster.in_sync(0)?;
+            (!members.contains(&"n2".to_owned())).then_some(())
+        });
+        assert!(cluster.nodes[1].runs(), "the replica's node goes on");
+        std::thread::sleep(Duration::from_secs(2));
+        cluster.nodes[1].kill();
+        cluster.nodes[1].start();
+        std::thread::sleep(Duration::from_secs(1));
+    });
+}
+
+/// The owner's disk is full: its writes fail, and it answers none of them as
+/// done. A replica takes its place.
+#[test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+fn an_owner_with_a_full_disk_acknowledges_nothing_more() {
+    check("full-owner", 2, |cluster, _| {
+        cluster.nodes[0].kill();
+        cluster.nodes[0].start_with_room_for(400);
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(cluster.nodes[0].runs(), "the owner's node goes on");
+        cluster.nodes[0].kill();
+        cluster.promote(1);
+        cluster.nodes[0].start();
+        std::thread::sleep(Duration::from_secs(2));
+    });
+}
+
+/// At level `leader`, a promotion loses exactly the acknowledged writes that
+/// the replica did not have, and the old owner reports as many.
+#[test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+fn at_level_leader_the_reported_loss_is_the_measured_one() {
+    const KEPT: u32 = 10;
+    const LOST: u32 = 7;
+    let Some(mut cluster) = Cluster::start("level-leader", 1, "leader") else {
+        return;
+    };
+    let to = usize::from(cluster.in_sync(0).unwrap().contains(&"n3".to_owned())) + 1;
+    let operations = cluster.path("/operations");
+    let write = |cluster: &Cluster, key: u32| {
+        let (source, target) = ((2 * key).to_string(), (2 * key + 1).to_string());
+        let body = json!({"op": "link", "source": source, "target": target});
+        let (status, body) = cluster.nodes[0].ask("POST", &operations, &body).unwrap();
+        assert_eq!((status, &body["changed"]), (200, &json!(true)), "{body}");
+    };
+    (0..KEPT).for_each(|key| write(&cluster, key));
+    // The replica has them: a fetch takes much less.
+    std::thread::sleep(Duration::from_secs(1));
+    cluster.nodes[0].peers.cut(true);
+    (KEPT..KEPT + LOST).for_each(|key| write(&cluster, key));
+    cluster.nodes[0].kill();
+
+    let answer = cluster.promote_with(to, &["--accept-data-loss", "--yes"], true);
+    // Not before: the answer that the link holds has the first of these
+    // writes, and the replica would still take it.
+    cluster.nodes[0].peers.cut(false);
+    assert_eq!(answer["data_loss_possible"], true);
+    let queries: Vec<_> = (0..WRITES)
+        .map(|key| {
+            let (source, target) = ((2 * key).to_string(), (2 * key + 1).to_string());
+            json!({"op": "connected", "source": source, "target": target})
+        })
+        .collect();
+    let batch = cluster.path("/batch");
+    let body = json!({ "operations": queries });
+    cluster.nodes[0].start();
+    let body = until("the new owner serves the graph", || {
+        let (status, body) = cluster.nodes[to].ask("POST", &batch, &body)?;
+        (status == 200).then_some(body)
+    });
+    let results = body["results"].as_array().unwrap().iter();
+    let there: Vec<_> = results.map(|result| result["connected"] == true).collect();
+    let expected: Vec<_> = (0..WRITES).map(|key| key < KEPT).collect();
+    assert_eq!(there, expected);
+
+    let series = "knotrel_cluster_lost_acknowledged_writes_total ";
+    let reported = until("the old owner reports the loss", || {
+        let metrics = request(cluster.nodes[0].http, "GET", "/metrics", "", "")?.text;
+        let value = metrics.lines().find_map(|line| line.strip_prefix(series))?;
+        value.parse().ok().filter(|lost: &u32| *lost > 0)
+    });
+    assert_eq!(reported, LOST);
+}

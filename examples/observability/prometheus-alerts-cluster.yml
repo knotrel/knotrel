@@ -204,3 +204,29 @@ groups:
         annotations:
           summary: "The node has kept a quarantined copy of a graph for 1 hour"
           runbook: "docs/alerting.md#knotrelclusterquarantinedcopies"
+
+      - alert: KnotrelClusterReplicatedWritesRefused
+        expr: knotrel_cluster_replicated_graphs{writes="refused"} > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A replicated graph of this node takes no writes: too few copies are in sync, or they are too far behind"
+          runbook: "docs/alerting.md#knotrelclusterreplicatedwritesrefused"
+
+      - alert: KnotrelClusterReplicasBehind
+        expr: knotrel_cluster_graph_replicas{state="behind"} > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A replica of one of this node's graphs has not been in sync for 15 minutes"
+          runbook: "docs/alerting.md#knotrelclusterreplicasbehind"
+
+      - alert: KnotrelClusterAcknowledgedWritesLost
+        expr: knotrel_cluster_lost_acknowledged_writes_total > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "This node has writes that may have been acknowledged and that the graph no longer has"
+          runbook: "docs/alerting.md#knotrelclusteracknowledgedwriteslost"

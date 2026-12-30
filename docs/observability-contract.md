@@ -2070,8 +2070,9 @@ the cluster-wide tenant quota, are `create_place` audit events. On control-plane
 layout 2 a node creates every graph on itself, so a creation is `local`, or
 `no_room` when the node has no room.
 
-**Not here yet.** Replica lag, in-sync set size and blocked commits come with
-replication ([#162](https://github.com/knotrel/knotrel/issues/162)).
+**Not here.** There is no series for how far a replica is behind or for how long
+writes waited for replicas. `GET /v1/cluster/graphs/{graph_id}` shows the
+position of each replica of one graph.
 
 **Tests.** `cluster/node_tests/metrics.rs` checks that every series exists
 from startup with exactly its closed label values and nothing else, that

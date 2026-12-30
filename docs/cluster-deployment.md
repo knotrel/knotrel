@@ -25,10 +25,12 @@ guide adds no guarantee of its own.
 - **No forwarding.** A node never forwards a request. A node that does not
   own the graph answers 421 `graph_not_owned` with the owner's client URL, and
   the client sends the request there ([what clients see](#what-clients-see)).
-- **No replication and no automatic failover.** A graph exists on its owner
-  only. While the owner is down, the graph is unavailable on every node until
-  the owner returns or the operator acts
-  ([owner loss](#when-a-node-is-lost)). Plan backups as for a single node.
+- **No automatic failover.** While the owner is down, the graph is unavailable
+  on every node until the owner returns or the operator acts
+  ([owner loss](#when-a-node-is-lost)). By default a graph exists on its owner
+  only. New in 1.9, a durable graph can have [replicas](#replicated-graphs) on
+  other nodes, and the operator can make one of them the owner. Plan backups as
+  for a single node in both cases.
 - **The default graph stays local.** Each node keeps its own default graph,
   outside the cluster, served by the single-graph routes as in 1.4.
 - **What can move:** `durable` graphs and `source_managed` graphs with
@@ -885,8 +887,10 @@ keep growing is a reason to exclude it.
   away before you take that node out.
   With a memory budget, the source loads a `bounded` graph to move it and
   keeps it in memory until the move ends.
-- **Failure domains.** Without replication, a lost node makes its graphs
-  unavailable. `KNOTREL_CLUSTER_ANTI_AFFINITY=tenant` spreads each tenant's
+- **Replicas.** Each replica takes about as much memory and disk on its node as
+  the graph takes on its owner ([replicated graphs](#replicated-graphs)).
+- **Failure domains.** A lost node makes the graphs it owns unavailable, and
+  only those with a replica can go on elsewhere. `KNOTREL_CLUSTER_ANTI_AFFINITY=tenant` spreads each tenant's
   graphs so that one node holds as few of them as possible.
 - **etcd.** Load is small: each node renews its lease every 3 seconds and
   writes to etcd when graphs are created, deleted, claimed or moved, and on
@@ -1164,11 +1168,118 @@ before anything is written, so a copy that went wrong is refused.
 
 Copies are yours to keep or delete: Knotrel never deletes a backup.
 
+## Replicated graphs
+
+New in 1.9, experimental, and off for every graph until you turn it on. A
+replicated graph has a copy on one or two other nodes, which follow its owner.
+When the owner is lost, you can make a replica the owner instead of waiting for
+the lost node or restoring a backup.
+
+### What replicas give and what they cost
+
+- **They keep a graph through the loss of a node.** With `ack` `in_sync`, the
+  default, a write is answered once every replica in sync has it on disk, and
+  making one of those replicas the owner loses no acknowledged write. With `ack`
+  `leader`, writes do not wait for the replicas, and losing the owner can lose
+  the newest acknowledged ones.
+- **You decide when a replica takes over.** Nothing does it automatically: the
+  graph is unavailable from the loss of its owner until you act, and at least
+  until the lost node's lease expires, about ten seconds.
+- **They take memory and disk.** Each replica keeps the whole graph in memory
+  and its log and checkpoints on disk, on its own node. With one replica a graph
+  costs about twice as much in the cluster, with two about three times.
+- **They do not make a graph faster or larger.** One node still takes all the
+  writes and answers all the reads of a graph, and the graph still has to fit in
+  that node's memory. At `in_sync` every write also waits for the network and
+  for the disks of the replicas.
+- **They are not backups.** A mistaken `cut` or a deleted graph is gone on every
+  copy within moments. Keep [backing up](#backups-in-a-cluster).
+
+### Before you turn it on
+
+- Run the cluster on [control-plane layout 2](#control-plane-layout-2), with
+  [etcd authentication](#etcd-authentication) and
+  [internal mutual TLS](#internal-mutual-tls), and every node on 1.9.
+- Have a node more than each graph has copies. With three nodes and one replica
+  for each graph, you can stop any node and still have two copies of each graph
+  soon after.
+- Set `KNOTREL_CLUSTER_ZONE` on each node if your nodes are in different
+  zones: the copies of a graph then go to different ones where possible, and
+  always with `KNOTREL_CLUSTER_REPLICA_ZONES=required`.
+- Leave room on every node for the replicas it may take, and limit their number
+  with `KNOTREL_CLUSTER_MAX_REPLICAS`.
+
+Then set `replication` on the graph, on its owner:
+
+```bash
+curl -X PATCH http://n1.example:8080/v1/graphs/<graph_id> \
+  -H 'content-type: application/json' -d '{"replication":{"replicas":1}}'
+```
+
+A new graph is loaded first and replicated afterwards. The members of
+`replication`, and what the graph answers while its replicas are away, are in
+[Replicating a graph](http-api.md#replicating-a-graph-cluster-mode-experimental-new-in-19).
+
+| `replicas` | `ack` | A replica is lost | The owner is lost |
+| --- | --- | --- | --- |
+| 1 | `in_sync` | writes stop until a replica is in sync again, or until you turn replication off | no acknowledged write is lost; writes wait for a second copy |
+| 2 | `in_sync` | writes go on with the other one | no acknowledged write is lost; writes go on |
+| 1 or 2 | `leader` | writes stop only once no replica keeps up | the newest acknowledged writes may be lost |
+
+### Maintenance of a node
+
+[Drain](http-api.md#cluster-administration-cluster-mode-experimental) the node
+before you stop it for long. The graphs it owns move to nodes that have their
+replicas, and the replicas it holds for others are replaced on other nodes. For
+a short restart this is not needed: a replica that comes back fetches only what
+it lacks.
+
+### The owner of a replicated graph is lost
+
+1. If the node comes back soon with its data directory, let it: it takes its
+   graphs again and nothing is lost.
+2. Otherwise read the graph on any node with
+   `GET /v1/cluster/graphs/{graph_id}` and choose a replica that is in sync.
+3. Assign the promotion, then ask that node for it:
+
+   ```bash
+   knotrel-server cluster assign-promotion <graph_id> <node> --yes
+   ```
+
+   ```bash
+   curl -X POST http://n2.example:8080/v1/cluster/graphs/<graph_id>/promote \
+     -H 'content-type: application/json' -d '{"node":"n2","expected_epoch":"<epoch>"}'
+   ```
+
+4. When the lost node returns, it becomes a replica by itself. If it does not,
+   turn replication off and on again to choose other nodes.
+
+With no replica in sync, a promotion can lose acknowledged writes and needs your
+explicit consent. Prefer the lost node's disk if you still have it
+([when a node is lost](#when-a-node-is-lost)). What a promotion refuses, and what
+happens to writes that only the old owner had, is in
+[Making a replica the owner](http-api.md#making-a-replica-the-owner).
+
+**One case waits for the lost node.** If the owner is lost during the few moments
+in which a planned move has stopped the graph's writes, no replica can be made
+the owner: the graph waits for that node, or for the
+[adoption of its disk](#when-a-node-is-lost).
+
+### What to watch
+
+`knotrel_cluster_replicated_graphs`, `knotrel_cluster_graph_replicas` and
+`knotrel_cluster_lost_acknowledged_writes_total`
+([observability contract](observability-contract.md#27-cluster-metrics-experimental-new-in-18)),
+with their [suggested alerts](alerting.md#cluster-mode).
+`GET /v1/cluster/graphs/{graph_id}` shows how far each replica of one graph is.
+
 ## When a node is lost
 
 Nothing moves a graph on its own. While its owner is down, a graph answers
 503 `graph_owner_unavailable` on every node. To recover:
 
+- **Make a replica the owner**, if the graph has one
+  ([replicated graphs](#replicated-graphs)).
 - **Bring the node back** with its data directory: it claims its graphs again.
 - **Move its data to another node** only once the old process is confirmed
   stopped or its volume detached: Knotrel cannot fence another host, so that
