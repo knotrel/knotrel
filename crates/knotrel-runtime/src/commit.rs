@@ -98,11 +98,15 @@ use std::time::{Duration, Instant};
 
 use crate::budget::Reservation;
 use crate::fence::{FencedError, Refusal, Ticket};
-use crate::graph::{GraphCell, Job, LockObserver, PanicMarker, ReleaseNotice};
+use crate::graph::{GraphCell, Job, LockObserver, PanicMarker, ReleaseNotice, Standing};
+use crate::replicate::{Wait, Waiting};
 use crate::residency::{Growth, MemoryError};
 
 /// The longest wait for a fuller group, whatever the last commit took.
 const MAX_WAIT: Duration = Duration::from_millis(1);
+
+/// How often a committed run looks whether a lapsed lease was renewed.
+const LAPSED_POLL: Duration = Duration::from_millis(20);
 
 /// How long after the end of a group the next one may wait for the writers
 /// seen around that end, when its commit took `commit`.
@@ -124,6 +128,24 @@ pub trait GroupCommit {
     ///
     /// When the writes could not be made durable; their outcome is unknown.
     fn commit(&mut self) -> Result<(), Self::Error>;
+
+    /// Whether new writes may run. Called under a graph lock before a run;
+    /// `false` refuses every queued write with [`Refusal::Unreplicated`].
+    fn accepts_writes(&self) -> bool {
+        true
+    }
+
+    /// Waits until what [`Self::commit`] made durable is committed on every
+    /// node that must have it ([`CommitGate`](crate::CommitGate)). Called
+    /// under the exclusive lock.
+    ///
+    /// # Errors
+    ///
+    /// When the wait ended without a commit; the outcome of the writes is
+    /// unknown.
+    fn replicate(&mut self, _waiting: &mut Waiting<'_>) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     /// Starts the plan of a run on this state ([ADR 0049]), called under the
     /// shared lock. `None`, the default, means that every write of this state
@@ -151,6 +173,28 @@ pub trait GroupPlan<S: GroupCommit>: Any {
     /// When the batches could not be made durable; their outcome is unknown
     /// and the graph is failed.
     fn persist(&mut self) -> Result<(), S::Error>;
+
+    /// Waits until what [`Self::persist`] made durable is committed on every
+    /// node that must have it. Called with no graph lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`GroupCommit::replicate`].
+    fn replicate(&mut self, _waiting: &mut Waiting<'_>) -> Result<(), S::Error> {
+        Ok(())
+    }
+
+    /// Whether [`Self::replicate`] waits for other nodes. The lease is then
+    /// checked again before the run is applied.
+    fn is_replicated(&self) -> bool {
+        false
+    }
+
+    /// The error of a run that may be committed, but whose node lost the
+    /// graph before it could show it.
+    fn unconfirmed(&self) -> S::Error {
+        self.diverged()
+    }
 
     /// Whether the run should take no further batch.
     fn is_full(&self) -> bool {
@@ -424,6 +468,21 @@ impl<S> Group<S> {
     /// Takes every queued write.
     fn drain(&self) -> Vec<Queued<S>> {
         self.queue.lock().items.drain(..).collect()
+    }
+
+    /// Refuses every queued write and wakes the jobs that wait for them. For
+    /// the writer with the turn, which keeps it.
+    fn refuse(&self, cell: &GraphCell<S>, refusal: Refusal) {
+        let queued = self.drain();
+        if queued.is_empty() {
+            return;
+        }
+        for write in queued {
+            let _unrun = write.run(cell, Err(refusal));
+        }
+        // A job that saw no result yet is waiting once this lock is free.
+        drop(self.turn.lock());
+        self.turn_free.notify_all();
     }
 
     /// Notes the end of a group of `answered` writes whose commit took
@@ -815,6 +874,39 @@ fn refuse_all<S>(cell: &GraphCell<S>) -> Run {
     Run::Refused
 }
 
+/// What a run does each time it looks whether its commit is complete: it
+/// refuses the writes behind a blocked commit, and gives up if the graph can
+/// no longer commit under the lease of `ticket`.
+fn waiting<S>(cell: &GraphCell<S>, ticket: Ticket, locked: bool) -> impl FnMut(Wait) -> bool + '_ {
+    move |wait| {
+        let blocked = wait == Wait::Blocked;
+        if locked {
+            cell.withhold_for_commit(blocked);
+        }
+        if blocked {
+            cell.group.refuse(cell, Refusal::Unreplicated);
+        }
+        !matches!(cell.standing(ticket), Standing::Lost)
+    }
+}
+
+/// Waits until the node may serve the graph under the claim of `ticket`, so
+/// that a committed run is shown only by its leader. `None` if the claim is
+/// lost. The lease may have been renewed since: the new ticket has its
+/// deadline.
+fn still_leading<S>(cell: &GraphCell<S>, ticket: Ticket) -> Option<Ticket> {
+    loop {
+        match cell.standing(ticket) {
+            Standing::Valid(ticket) => return Some(ticket),
+            Standing::Lost => return None,
+            Standing::Lapsed => {
+                cell.group.refuse(cell, Refusal::DeadlinePassed);
+                std::thread::sleep(LAPSED_POLL);
+            }
+        }
+    }
+}
+
 /// A planned run (see the module documentation). The caller has the turn.
 fn run_planned<S: GroupCommit + 'static>(cell: &GraphCell<S>, observer: &impl LockObserver) -> Run {
     let _planned;
@@ -823,7 +915,7 @@ fn run_planned<S: GroupCommit + 'static>(cell: &GraphCell<S>, observer: &impl Lo
     let _marker = PanicMarker(&cell.failed);
     let mut ready: Vec<Queued<S>> = Vec::new();
     let mut writes = 0;
-    let (mut plan, ticket) = {
+    let (mut plan, mut ticket) = {
         let guard = cell.slot.read();
         if guard.failed || cell.failed_flag() {
             cell.mark_failed();
@@ -838,7 +930,7 @@ fn run_planned<S: GroupCommit + 'static>(cell: &GraphCell<S>, observer: &impl Lo
             return Run::Unplanned;
         };
         // Once for the whole run, before any batch is planned.
-        let ticket = match cell.fence_check() {
+        let ticket = match cell.fence_check_write(state) {
             Ok(ticket) => ticket,
             Err(refusal) => {
                 observer.lock_acquired();
@@ -860,7 +952,15 @@ fn run_planned<S: GroupCommit + 'static>(cell: &GraphCell<S>, observer: &impl Lo
         (plan, ticket)
     };
     let committing = Instant::now();
-    let persisted = plan.persist();
+    let persisted = plan
+        .persist()
+        .and_then(|()| plan.replicate(&mut waiting(cell, ticket, false)))
+        .and_then(|()| {
+            if plan.is_replicated() {
+                ticket = still_leading(cell, ticket).ok_or_else(|| plan.unconfirmed())?;
+            }
+            Ok(())
+        });
     let commit = committing.elapsed();
     let committed = persisted.and_then(|()| apply_planned(cell, observer, &mut ready, &mut *plan));
     if committed.is_err() {
@@ -936,7 +1036,7 @@ fn run_locked<S: GroupCommit>(
         return refuse_all(cell);
     };
     // Once for the whole run, before any batch runs.
-    let ticket = match cell.fence_check() {
+    let ticket = match cell.fence_check_write(state) {
         Ok(ticket) => ticket,
         Err(refusal) => {
             for queued in cell.group.drain() {
@@ -958,7 +1058,11 @@ fn run_locked<S: GroupCommit>(
         .map(|queued| queued.run(cell, Ok((&mut *state, ticket))))
         .collect();
     let committing = Instant::now();
-    let committed = state.commit();
+    let committed = state.commit().and_then(|()| {
+        let replicated = state.replicate(&mut waiting(cell, ticket, true));
+        cell.withhold_for_commit(false);
+        replicated
+    });
     let commit = committing.elapsed();
     if committed.is_err() {
         cell.mark_failed();

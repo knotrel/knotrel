@@ -19,6 +19,7 @@
     expect(dead_code, reason = "called from step 4 of ADR 0056 on")
 )]
 
+pub(crate) mod commit;
 mod leader;
 mod replica;
 

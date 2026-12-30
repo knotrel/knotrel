@@ -72,6 +72,8 @@ use knotrel_storage::wal::{
 };
 use knotrel_storage::{ImageCollector, ImageSource, LogicalImage, PublishReport, StoreError};
 
+use crate::replicate::{CommitGate, Waiting};
+
 /// Options of a [`DurableLog`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DurableOptions {
@@ -102,6 +104,7 @@ impl Default for DurableOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DurabilityError {
     cause: WalError,
+    unconfirmed: bool,
 }
 
 impl DurabilityError {
@@ -117,6 +120,7 @@ impl DurabilityError {
     #[must_use]
     pub fn diverged() -> Self {
         Self {
+            unconfirmed: false,
             cause: WalError::InvalidRecord(
                 "a durable write could not be applied to the graph in memory as planned".into(),
             ),
@@ -124,8 +128,37 @@ impl DurabilityError {
     }
 }
 
+impl DurabilityError {
+    fn of(cause: WalError) -> Self {
+        Self {
+            cause,
+            unconfirmed: false,
+        }
+    }
+
+    /// The error of records that are synced here, but that this node stopped
+    /// waiting for the graph's other nodes to confirm. The log is intact;
+    /// whether the records are committed is for the next leader to decide.
+    #[must_use]
+    pub fn unconfirmed() -> Self {
+        Self {
+            cause: WalError::InvalidRecord("the other nodes did not confirm the records".into()),
+            unconfirmed: true,
+        }
+    }
+
+    /// Whether this is [`Self::unconfirmed`], not a failure of the log.
+    #[must_use]
+    pub fn is_unconfirmed(&self) -> bool {
+        self.unconfirmed
+    }
+}
+
 impl fmt::Display for DurabilityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.unconfirmed {
+            return write!(f, "the commit is not confirmed: {}", self.cause);
+        }
         write!(f, "the graph's log failed: {}", self.cause)
     }
 }
@@ -186,6 +219,10 @@ pub struct DurableLog {
     /// Whether records were staged since the last successful sync.
     unsynced: bool,
     failure: Option<DurabilityError>,
+    /// Decides when synced records are committed; `None` without replication.
+    gate: Option<Arc<dyn CommitGate>>,
+    /// The epoch of the next record.
+    epoch: u64,
 }
 
 impl fmt::Debug for DurableLog {
@@ -211,6 +248,50 @@ impl DurableLog {
     #[must_use]
     pub fn position(&self) -> CommitPosition {
         self.position
+    }
+
+    /// The epoch that the next record must carry: that of the gate, or the
+    /// newest in the log, which goes on carrying epochs after replication is
+    /// turned off (ADR 0056 decision 6). 0 for a graph never replicated.
+    #[must_use]
+    pub fn record_epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Commits through `gate` from now on, or on this node alone with `None`.
+    /// Call it under the exclusive lock with no staged record.
+    pub fn replicate_through(&mut self, gate: Option<Arc<dyn CommitGate>>) {
+        if let Some(gate) = &gate {
+            self.epoch = self.epoch.max(gate.epoch());
+        }
+        self.gate = gate;
+    }
+
+    /// Whether a new write could commit now.
+    #[must_use]
+    pub fn accepts_writes(&self) -> bool {
+        self.gate.as_ref().is_none_or(|gate| gate.accepts_writes())
+    }
+
+    /// Waits until every synced record is committed ([`CommitGate`]). Returns
+    /// at once without a gate.
+    ///
+    /// # Errors
+    ///
+    /// [`DurabilityError::unconfirmed`] if the wait ended without a commit.
+    /// The log is failed from then on.
+    pub fn replicate(&mut self, waiting: &mut Waiting<'_>) -> Result<(), DurabilityError> {
+        self.check()?;
+        let committed = self
+            .gate
+            .as_ref()
+            .is_none_or(|gate| gate.commit(self.position, waiting));
+        if committed {
+            return Ok(());
+        }
+        let error = DurabilityError::unconfirmed();
+        self.failure = Some(error.clone());
+        Err(error)
     }
 
     /// The graph's log store, for backups (listing segments and placing
@@ -336,6 +417,7 @@ impl DurableLog {
     #[must_use]
     pub fn appender(&self) -> LogAppender {
         LogAppender {
+            gate: self.gate.clone(),
             shared: Arc::clone(&self.shared),
             position: self.position,
         }
@@ -425,7 +507,7 @@ impl DurableLog {
     }
 
     fn fail(&mut self, cause: WalError) -> DurabilityError {
-        let error = DurabilityError { cause };
+        let error = DurabilityError::of(cause);
         self.failure = Some(error.clone());
         error
     }
@@ -435,6 +517,7 @@ impl DurableLog {
 /// [`DurableLog::appender`].
 pub struct LogAppender {
     shared: Arc<Shared>,
+    gate: Option<Arc<dyn CommitGate>>,
     /// After the last appended record.
     position: CommitPosition,
 }
@@ -460,7 +543,7 @@ impl LogAppender {
         if records.is_empty() {
             return Ok(());
         }
-        let failed = |cause| DurabilityError { cause };
+        let failed = DurabilityError::of;
         for record in records {
             if record.before != self.position {
                 return Err(failed(WalError::PositionMismatch {
@@ -477,6 +560,30 @@ impl LogAppender {
                 expected: self.position,
                 found: durable,
             })),
+        }
+    }
+}
+
+impl LogAppender {
+    /// Whether [`Self::replicate`] waits for other nodes.
+    #[must_use]
+    pub fn is_replicated(&self) -> bool {
+        self.gate.is_some()
+    }
+
+    /// Waits until every appended record is committed; see
+    /// [`DurableLog::replicate`].
+    ///
+    /// # Errors
+    ///
+    /// [`DurabilityError::unconfirmed`] if the wait ended without a commit;
+    /// the graph must be failed.
+    pub fn replicate(&self, waiting: &mut Waiting<'_>) -> Result<(), DurabilityError> {
+        match &self.gate {
+            Some(gate) if !gate.commit(self.position, waiting) => {
+                Err(DurabilityError::unconfirmed())
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -880,7 +987,10 @@ fn opened_log(
     checkpoint: Option<CommitPosition>,
     position: CommitPosition,
 ) -> DurableLog {
+    let epoch = stores.log.epochs().last_epoch();
     DurableLog {
+        gate: None,
+        epoch,
         shared: Arc::new(Shared {
             graph_id: stores.graph_id,
             log: stores.log,

@@ -2477,6 +2477,24 @@ pub(crate) fn moving(cutover: Duration) -> Response {
     response
 }
 
+/// 503 `replication_unavailable` with `Retry-After`: too few nodes of the
+/// replicated graph are in sync, and nothing was applied ([ADR 0056]).
+///
+/// [ADR 0056]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0056-replicated-commits-and-the-turn.md
+pub(crate) fn unreplicated() -> Response {
+    let mut response = error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::ReplicationUnavailable,
+        "too few nodes of the graph are in sync and nothing was applied; retry after Retry-After"
+            .into(),
+    );
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        retry_after(Duration::from_secs(1)),
+    );
+    response
+}
+
 /// The body of a 421 `graph_not_owned` answer: the usual error body and the
 /// owner hint.
 #[derive(serde::Serialize)]
@@ -3215,6 +3233,10 @@ mod node_tests {
             (
                 crate::service::ClusterRefusal::CommitUnconfirmed,
                 "commit_unconfirmed",
+            ),
+            (
+                crate::service::ClusterRefusal::Unreplicated,
+                "replication_unavailable",
             ),
         ] {
             let (status, _, body) = parts(crate::api::cluster_refusal(refusal)).await;

@@ -320,6 +320,10 @@ pub fn knotrel_runtime::CheckpointTicket::graph_id(&self) -> &str
 pub fn knotrel_runtime::CheckpointTicket::position(&self) -> knotrel_storage::wal::CommitPosition
 pub fn knotrel_runtime::CheckpointTicket::publish(self, image: &knotrel_storage::image::LogicalImage) -> core::result::Result<knotrel_runtime::CheckpointReport, knotrel_runtime::CheckpointError>
 pub fn knotrel_runtime::CheckpointTicket::publish_source(self, source: &mut dyn knotrel_storage::image::ImageSource) -> core::result::Result<knotrel_runtime::CheckpointReport, knotrel_runtime::CheckpointError>
+pub trait knotrel_runtime::CommitGate: core::marker::Send + core::marker::Sync
+pub fn knotrel_runtime::CommitGate::accepts_writes(&self) -> bool
+pub fn knotrel_runtime::CommitGate::commit(&self, end: knotrel_storage::wal::CommitPosition, waiting: &mut knotrel_runtime::Waiting<'_>) -> bool
+pub fn knotrel_runtime::CommitGate::epoch(&self) -> u64
 #[non_exhaustive] pub enum knotrel_runtime::CreateError
 impl core::clone::Clone for knotrel_runtime::CreateError
 impl core::clone::TrivialClone for knotrel_runtime::CreateError
@@ -522,6 +526,8 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DurabilityErro
 impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DurabilityError
 pub fn knotrel_runtime::DurabilityError::cause(&self) -> &knotrel_storage::wal::WalError
 pub fn knotrel_runtime::DurabilityError::diverged() -> Self
+pub fn knotrel_runtime::DurabilityError::is_unconfirmed(&self) -> bool
+pub fn knotrel_runtime::DurabilityError::unconfirmed() -> Self
 pub struct knotrel_runtime::DurableLog { /* private fields */ }
 impl core::fmt::Debug for knotrel_runtime::DurableLog
 impl core::marker::Freeze for knotrel_runtime::DurableLog
@@ -532,6 +538,7 @@ impl core::marker::UnsafeUnpin for knotrel_runtime::DurableLog
 impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DurableLog
 impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DurableLog
 impl knotrel_runtime::GroupCommit for knotrel_runtime::DurableLog
+pub fn knotrel_runtime::DurableLog::accepts_writes(&self) -> bool
 pub fn knotrel_runtime::DurableLog::adopt(&mut self, record: &knotrel_storage::wal::LogRecord) -> core::result::Result<(), knotrel_runtime::DurabilityError>
 pub fn knotrel_runtime::DurableLog::appender(&self) -> knotrel_runtime::LogAppender
 pub fn knotrel_runtime::DurableLog::begin_checkpoint(&self) -> core::option::Option<knotrel_runtime::CheckpointTicket>
@@ -545,6 +552,9 @@ pub fn knotrel_runtime::DurableLog::log(&self) -> &alloc::sync::Arc<dyn knotrel_
 pub fn knotrel_runtime::DurableLog::lookup(&self, key: &str, request_digest: &[u8]) -> knotrel_storage::wal::IdempotencyLookup<'_>
 pub fn knotrel_runtime::DurableLog::options(&self) -> knotrel_runtime::DurableOptions
 pub fn knotrel_runtime::DurableLog::position(&self) -> knotrel_storage::wal::CommitPosition
+pub fn knotrel_runtime::DurableLog::record_epoch(&self) -> u64
+pub fn knotrel_runtime::DurableLog::replicate(&mut self, waiting: &mut knotrel_runtime::Waiting<'_>) -> core::result::Result<(), knotrel_runtime::DurabilityError>
+pub fn knotrel_runtime::DurableLog::replicate_through(&mut self, gate: core::option::Option<alloc::sync::Arc<dyn knotrel_runtime::CommitGate>>)
 pub fn knotrel_runtime::DurableLog::stage(&mut self, record: knotrel_storage::wal::LogRecord) -> core::result::Result<(), knotrel_runtime::DurabilityError>
 pub fn knotrel_runtime::DurableLog::sync(&mut self) -> core::result::Result<knotrel_storage::wal::CommitPosition, knotrel_runtime::DurabilityError>
 pub fn knotrel_runtime::DurableLog::window(&self) -> &knotrel_storage::wal::IdempotencyWindow
@@ -759,6 +769,7 @@ pub fn knotrel_runtime::GraphHandle::status(&self) -> knotrel_runtime::GraphStat
 pub fn knotrel_runtime::GraphHandle::tenant(&self) -> &knotrel_runtime::TenantId
 #[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::try_raw_read(&self) -> core::option::Option<impl core::ops::deref::Deref<Target = S> + '_>
 #[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::try_raw_write(&self) -> core::option::Option<impl core::ops::deref::DerefMut<Target = S> + '_>
+pub fn knotrel_runtime::GraphHandle::withhold(&self, withheld: bool)
 pub fn knotrel_runtime::GraphHandle::write_now<R>(&self, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::GraphUnavailable>
 pub struct knotrel_runtime::GraphId(_);
 impl core::clone::Clone for knotrel_runtime::GraphId
@@ -981,13 +992,18 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GraphUnavailab
 impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphUnavailable
 pub trait knotrel_runtime::GroupCommit
 pub type knotrel_runtime::GroupCommit::Error: core::clone::Clone + core::marker::Send + core::marker::Sync + 'static
+pub fn knotrel_runtime::GroupCommit::accepts_writes(&self) -> bool
 pub fn knotrel_runtime::GroupCommit::commit(&mut self) -> core::result::Result<(), <Self as knotrel_runtime::GroupCommit>::Error>
 pub fn knotrel_runtime::GroupCommit::plan_group(&self) -> core::option::Option<alloc::boxed::Box<dyn knotrel_runtime::GroupPlan<Self>>> where Self: core::marker::Sized
+pub fn knotrel_runtime::GroupCommit::replicate(&mut self, _waiting: &mut knotrel_runtime::Waiting<'_>) -> core::result::Result<(), <Self as knotrel_runtime::GroupCommit>::Error>
 pub trait knotrel_runtime::GroupPlan<S: knotrel_runtime::GroupCommit>: core::any::Any
 pub fn knotrel_runtime::GroupPlan::diverged(&self) -> <S as knotrel_runtime::GroupCommit>::Error
 pub fn knotrel_runtime::GroupPlan::finish(&mut self, _state: &mut S)
 pub fn knotrel_runtime::GroupPlan::is_full(&self) -> bool
+pub fn knotrel_runtime::GroupPlan::is_replicated(&self) -> bool
 pub fn knotrel_runtime::GroupPlan::persist(&mut self) -> core::result::Result<(), <S as knotrel_runtime::GroupCommit>::Error>
+pub fn knotrel_runtime::GroupPlan::replicate(&mut self, _waiting: &mut knotrel_runtime::Waiting<'_>) -> core::result::Result<(), <S as knotrel_runtime::GroupCommit>::Error>
+pub fn knotrel_runtime::GroupPlan::unconfirmed(&self) -> <S as knotrel_runtime::GroupCommit>::Error
 #[non_exhaustive] pub enum knotrel_runtime::GroupWriteError<E>
 impl<E: core::clone::Clone> core::clone::Clone for knotrel_runtime::GroupWriteError<E>
 impl<E: core::cmp::Eq> core::cmp::Eq for knotrel_runtime::GroupWriteError<E>
@@ -1199,7 +1215,9 @@ impl core::marker::Unpin for knotrel_runtime::LogAppender
 impl core::marker::UnsafeUnpin for knotrel_runtime::LogAppender
 impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::LogAppender
 impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::LogAppender
+pub fn knotrel_runtime::LogAppender::is_replicated(&self) -> bool
 pub fn knotrel_runtime::LogAppender::persist(&mut self, records: &[knotrel_storage::wal::LogRecord]) -> core::result::Result<(), knotrel_runtime::DurabilityError>
+pub fn knotrel_runtime::LogAppender::replicate(&self, waiting: &mut knotrel_runtime::Waiting<'_>) -> core::result::Result<(), knotrel_runtime::DurabilityError>
 #[non_exhaustive] pub enum knotrel_runtime::LookupError
 impl core::clone::Clone for knotrel_runtime::LookupError
 impl core::clone::TrivialClone for knotrel_runtime::LookupError
@@ -1493,6 +1511,7 @@ pub knotrel_runtime::Refusal::DeadlinePassed
 pub knotrel_runtime::Refusal::NotOwned
 pub knotrel_runtime::Refusal::Quarantined
 pub knotrel_runtime::Refusal::Unavailable
+pub knotrel_runtime::Refusal::Unreplicated
 pub struct knotrel_runtime::Reservation { /* private fields */ }
 impl core::fmt::Debug for knotrel_runtime::Reservation
 impl core::marker::Freeze for knotrel_runtime::Reservation
@@ -1863,6 +1882,24 @@ pub knotrel_runtime::UpdateError::Invalid(knotrel_runtime::RecordError)
 pub knotrel_runtime::UpdateError::Invalid::0: knotrel_runtime::RecordError
 pub knotrel_runtime::UpdateError::NotFound
 pub knotrel_runtime::UpdateError::RevisionMismatch
+pub enum knotrel_runtime::Wait
+impl core::clone::Clone for knotrel_runtime::Wait
+impl core::clone::TrivialClone for knotrel_runtime::Wait
+impl core::cmp::Eq for knotrel_runtime::Wait
+impl core::cmp::PartialEq for knotrel_runtime::Wait
+impl core::fmt::Debug for knotrel_runtime::Wait
+impl core::marker::Copy for knotrel_runtime::Wait
+impl core::marker::Freeze for knotrel_runtime::Wait
+impl core::marker::Send for knotrel_runtime::Wait
+impl core::marker::StructuralPartialEq for knotrel_runtime::Wait
+impl core::marker::Sync for knotrel_runtime::Wait
+impl core::marker::Unpin for knotrel_runtime::Wait
+impl core::marker::UnsafeUnpin for knotrel_runtime::Wait
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Wait
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Wait
+pub knotrel_runtime::Wait::Blocked
+pub knotrel_runtime::Wait::Confirming
+pub type knotrel_runtime::Waiting<'a> = dyn core::ops::function::FnMut(knotrel_runtime::Wait) -> bool + 'a
 #[non_exhaustive] pub enum knotrel_runtime::WriteError
 impl core::clone::Clone for knotrel_runtime::WriteError
 impl core::clone::TrivialClone for knotrel_runtime::WriteError
