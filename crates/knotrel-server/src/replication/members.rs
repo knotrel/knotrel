@@ -24,6 +24,7 @@ use knotrel_runtime::CommitGate as _;
 
 use super::AckLevel;
 use super::commit::Commits;
+use super::lag::LagLimits;
 use super::leader::{Change, InSyncSet, Leader};
 use super::serve::{Led, leads};
 use crate::cluster::ClusterNode;
@@ -157,7 +158,13 @@ pub(crate) async fn lead(
                 }
             };
             let leader = Leader::new(node, epoch, level(set.ack), in_sync, synced, known);
-            let commits = Arc::new(Commits::new(epoch, leader, synced));
+            let commits = Commits::new(epoch, leader, synced);
+            let commits = Arc::new(match set.ack {
+                ReplicaAck::InSync { .. } => commits,
+                ReplicaAck::Leader => commits
+                    .limited(LagLimits::default(), Arc::clone(&stores.0))
+                    .ok()?,
+            });
             log.replicate_through(Some(Arc::clone(&commits) as _));
             Some((commits, stores, set))
         })
@@ -165,7 +172,7 @@ pub(crate) async fn lead(
     let made = made.await.map_err(|error| error.to_string())?;
     let (commits, stores, set) = made
         .map_err(|_| "the graph failed or cannot be loaded")?
-        .ok_or("the graph is not durable, or its checkpoints cannot be read")?;
+        .ok_or("the graph is not durable, or its stores cannot be read")?;
     let led = Arc::new(Led::new(commits, handle, stores));
     let replicas = Arc::clone(&led);
     let nodes = set.replicas;

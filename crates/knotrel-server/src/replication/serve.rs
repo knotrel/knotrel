@@ -163,6 +163,21 @@ impl Leading {
         graphs.get(graph).is_some_and(|now| Arc::ptr_eq(now, led))
     }
 
+    /// Whether the replicas of the local graph `id` lag too much for a write
+    /// (ADR 0039 decision 6).
+    pub(crate) fn is_lagging(&self, id: &knotrel_runtime::GraphId) -> bool {
+        let led = {
+            let graphs = self.graphs.lock();
+            if graphs.is_empty() {
+                return false;
+            }
+            GraphId::new(id.as_str())
+                .ok()
+                .and_then(|id| graphs.get(&id).cloned())
+        };
+        led.is_some_and(|led| led.commits.is_lagging())
+    }
+
     /// Whether the writes of the local graph `id` wait for replicas.
     pub(crate) fn waits_for_replicas(&self, id: &knotrel_runtime::GraphId) -> bool {
         let graphs = self.graphs.lock();

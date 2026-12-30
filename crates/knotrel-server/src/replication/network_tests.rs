@@ -184,18 +184,31 @@ fn in_sync(entry: &Versioned<CatalogEntry>) -> InSyncSet {
     }
 }
 
-/// Writes the graph's replica set, as its leader `n1` does.
-pub(super) async fn change(
+pub(super) const IN_SYNC: ReplicaAck = ReplicaAck::InSync { min_in_sync: 2 };
+
+/// [`change_at`] level `in_sync`.
+async fn change(
     n1: &Node,
     graph: &GraphId,
     replicas: Option<&[&str]>,
     in_sync: &[&str],
 ) -> Versioned<CatalogEntry> {
+    change_at(n1, graph, replicas, in_sync, IN_SYNC).await
+}
+
+/// Writes the graph's replica set, as its leader `n1` does.
+pub(super) async fn change_at(
+    n1: &Node,
+    graph: &GraphId,
+    replicas: Option<&[&str]>,
+    in_sync: &[&str],
+    ack: ReplicaAck,
+) -> Versioned<CatalogEntry> {
     let entry = n1.client.graph(graph.clone()).await.unwrap().unwrap();
     let set = replicas.map(|replicas| ReplicaSet {
         replicas: names(replicas),
         in_sync: names(in_sync),
-        ack: ReplicaAck::InSync { min_in_sync: 2 },
+        ack,
         epoch: entry.value.epoch,
     });
     let change = ReplicaSetChange {

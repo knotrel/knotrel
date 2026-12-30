@@ -948,6 +948,7 @@ Codes produced only in [cluster mode](#cluster-mode-experimental-new-in-15) (exp
 - `graph_owner_unavailable` (503): graph resource routes and routes of a created graph: no node can serve the graph now, or this node has lost its lease or cannot read the cluster catalog; nothing applied by this node
 - `move_refused` (409): `POST` and `DELETE /v1/cluster/graphs/{graph_id}/move`: the move or its withdrawal is refused; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental))
 - `release_refused` (409): new in 1.9: `POST /v1/cluster/copies/{graph_id}/release`: the copy is `foreign`, or this server's settings cannot open it; the message says why, and nothing was created
+- `replication_lagging` (503): new in 1.9: writes of a graph replicated at level `leader`: its replicas are too far behind; sent with `Retry-After`; nothing applied. No graph can be replicated yet, so no answer carries it
 - `replication_unavailable` (503): new in 1.9: too few nodes of a replicated graph are in sync; nothing applied. No graph can be replicated yet, so no answer carries it
 - `wrong_node` (421): new in 1.8, only on [control-plane layout 2](cluster-deployment.md#control-plane-layout-2): `POST` and `DELETE /v1/cluster/nodes/{node}/drain` sent to another node than `{node}`, `POST /v1/cluster/graphs/{graph_id}/move` sent to another node than the graph's owner, and `DELETE /v1/cluster/graphs/{graph_id}/move` sent to another node than the move's destination: only that node may make the change, which the message names; nothing applied
 
