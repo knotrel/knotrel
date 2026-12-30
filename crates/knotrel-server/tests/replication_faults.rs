@@ -929,9 +929,11 @@ fn at_level_leader_the_reported_loss_is_the_measured_one() {
     cluster.nodes[0].peers.cut(true);
     (KEPT..KEPT + LOST).for_each(|key| write(&cluster, key));
     cluster.nodes[0].kill();
-    cluster.nodes[0].peers.cut(false);
 
     let answer = cluster.promote_with(to, &["--accept-data-loss", "--yes"], true);
+    // Not before: the answer that the link holds has the first of these
+    // writes, and the replica would still take it.
+    cluster.nodes[0].peers.cut(false);
     assert_eq!(answer["data_loss_possible"], true);
     let queries: Vec<_> = (0..WRITES)
         .map(|key| {
