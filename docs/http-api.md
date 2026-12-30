@@ -31,7 +31,9 @@ The server does not provide any of the following:
 
 - persistence, write-ahead logging or recovery after a restart or crash, beyond
   the opt-in, on-demand [snapshots](#snapshots-opt-in) of a source-managed graph;
-- high availability, replication or failover;
+- high availability or automatic failover. In cluster mode a durable graph can
+  have [replicas](#replicating-a-graph-cluster-mode-experimental-new-in-19), off
+  by default, and an operator decides when one of them becomes the owner;
 - rollback of earlier operations in a batch, or any transaction spanning
   several requests;
 - request deduplication or exactly-once delivery;
