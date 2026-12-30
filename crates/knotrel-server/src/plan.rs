@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use knotrel_core::{BatchPlanner, Plannable};
-use knotrel_runtime::{DurabilityError, GroupPlan, Growth, LogAppender, PlannedBatch};
+use knotrel_runtime::{DurabilityError, GroupPlan, Growth, LogAppender, PlannedBatch, Waiting};
 use knotrel_storage::wal::{CommitPosition, IdempotencyLookup, IdempotencyStamp, LogRecord};
 
 use crate::api::{Operation, Outcome};
@@ -59,6 +59,8 @@ pub(crate) struct DurablePlan {
     appender: LogAppender,
     /// The position after the last planned record.
     position: CommitPosition,
+    /// The epoch of its records.
+    epoch: u64,
     records: Vec<LogRecord>,
     /// The record of each key planned in this group.
     keys: HashMap<String, usize>,
@@ -79,6 +81,7 @@ impl DurablePlan {
             planner: state.spare_planner.take(),
             appender: log.appender(),
             position: log.position(),
+            epoch: log.record_epoch(),
             records: Vec::new(),
             keys: HashMap::new(),
             counted_keys: 0,
@@ -119,6 +122,21 @@ impl DurablePlan {
 impl GroupPlan<GraphState> for DurablePlan {
     fn persist(&mut self) -> Result<(), DurabilityError> {
         self.appender.persist(&self.records)
+    }
+
+    fn replicate(&mut self, waiting: &mut Waiting<'_>) -> Result<(), DurabilityError> {
+        if self.records.is_empty() {
+            return Ok(());
+        }
+        self.appender.replicate(waiting)
+    }
+
+    fn is_replicated(&self) -> bool {
+        self.appender.is_replicated()
+    }
+
+    fn unconfirmed(&self) -> DurabilityError {
+        DurabilityError::unconfirmed()
     }
 
     fn is_full(&self) -> bool {
@@ -289,7 +307,7 @@ impl PlannedBatch<GraphState> for DurableWrite {
                 operations: std::mem::take(&mut self.encoded),
                 idempotency: self.stamp.take(),
                 outcomes: encode_outcomes(&self.answers),
-                epoch: 0,
+                epoch: plan.epoch,
             });
             index
         });

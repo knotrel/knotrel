@@ -19,8 +19,8 @@ struct GateState {
 
 /// An in-memory log whose syncs a test can hold.
 #[derive(Debug)]
-struct Gate {
-    inner: MemoryLogStore,
+pub(super) struct Gate {
+    pub(super) inner: MemoryLogStore,
     state: Mutex<GateState>,
     moved: Condvar,
 }
@@ -33,7 +33,7 @@ impl Gate {
             moved: Condvar::new(),
         })
     }
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Self::over(MemoryLogStore::new(
             DEFAULT_GRAPH_ID,
             CommitPosition::ZERO,
@@ -115,7 +115,7 @@ impl LogStore for Gate {
     }
 }
 
-async fn until(condition: impl Fn() -> bool) {
+pub(super) async fn until(condition: impl Fn() -> bool) {
     let start = std::time::Instant::now();
     while !condition() {
         assert!(start.elapsed() < Duration::from_secs(30), "stuck");
@@ -124,7 +124,7 @@ async fn until(condition: impl Fn() -> bool) {
 }
 
 /// A durable default graph on `log`, whose groups are planned if `plans`.
-fn gated(
+pub(super) fn gated(
     dir: &GraphDir,
     log: Arc<dyn LogStore>,
     engine: EngineConfig,
@@ -153,10 +153,10 @@ fn gated(
     service
 }
 
-type Request = (Vec<Operation>, Option<String>);
-type Running = tokio::task::JoinHandle<Result<ExecutionResult, ServiceError>>;
+pub(super) type Request = (Vec<Operation>, Option<String>);
+pub(super) type Running = tokio::task::JoinHandle<Result<ExecutionResult, ServiceError>>;
 
-fn send(service: &Service, (operations, key): Request) -> Running {
+pub(super) fn send(service: &Service, (operations, key): Request) -> Running {
     let service = service.clone();
     tokio::spawn(async move {
         service
@@ -166,7 +166,7 @@ fn send(service: &Service, (operations, key): Request) -> Running {
 }
 
 /// Queues `requests` in order behind a sync held at the gate.
-async fn queue(service: &Service, requests: Vec<Request>) -> Vec<Running> {
+pub(super) async fn queue(service: &Service, requests: Vec<Request>) -> Vec<Running> {
     let mut running = Vec::new();
     for request in requests {
         let queued = service.graph.queued_writes();

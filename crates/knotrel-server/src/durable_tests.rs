@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 /// Planned commit groups (ADR 0049).
 #[path = "plan_tests.rs"]
 mod plan_tests;
+/// Replicated commits (ADR 0056).
+#[path = "replication/commit_tests.rs"]
+mod replicated_tests;
 
 const ENGINES: [EngineConfig; 4] = [
     EngineConfig::CompactBfs,

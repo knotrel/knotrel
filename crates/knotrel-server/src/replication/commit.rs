@@ -1,0 +1,212 @@
+//! The leader of one graph at run time: the rules of [`Leader`] under the
+//! short lock of ADR 0056 decision 4, for the writer that waits for a commit
+//! and for the replicas' fetches.
+
+use std::time::Duration;
+
+use knotrel_cluster::Epoch;
+use knotrel_runtime::{CommitGate, Wait, Waiting};
+use knotrel_storage::wal::{CommitPosition, EpochHistory};
+use parking_lot::{Condvar, Mutex};
+use tokio::sync::watch;
+
+use super::leader::{Change, ChangeRefused, Fetch, FetchDecision, InSyncSet, Leader};
+
+/// How often a waiting commit checks the claim and refuses the writes queued
+/// behind it. A confirmation wakes it at once.
+const POLL: Duration = Duration::from_millis(20);
+
+/// What a replica can be sent: a waiting fetch answers when it moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Progress {
+    /// The end of the leader's synced log.
+    pub(super) synced: CommitPosition,
+    /// `None` while the graph is not served.
+    pub(super) commit: Option<CommitPosition>,
+}
+
+/// The leader of a graph in one epoch, shared by its writers and its
+/// replicas' fetches. The [`CommitGate`] of the graph's log.
+#[derive(Debug)]
+pub(crate) struct Commits {
+    epoch: Epoch,
+    state: Mutex<State>,
+    /// Signalled when the commit position may have moved, or at the end.
+    moved: Condvar,
+    progress: watch::Sender<Progress>,
+}
+
+#[derive(Debug)]
+struct State {
+    leader: Leader,
+    /// Set for good when the node stops leading, or stops.
+    ended: bool,
+}
+
+impl Commits {
+    /// `leader` leads in `epoch`, with its log synced up to `synced`.
+    pub(super) fn new(epoch: Epoch, leader: Leader, synced: CommitPosition) -> Self {
+        let commit = leader.commit();
+        Self {
+            epoch,
+            state: Mutex::new(State {
+                leader,
+                ended: false,
+            }),
+            moved: Condvar::new(),
+            progress: watch::Sender::new(Progress { synced, commit }),
+        }
+    }
+
+    /// Follows the positions a fetch can be answered with.
+    pub(super) fn progress(&self) -> watch::Receiver<Progress> {
+        self.progress.subscribe()
+    }
+
+    /// Runs `change` on the rules, then commits what it allows and wakes who
+    /// waits for it: no change of the rules can forget to.
+    fn with<R>(&self, change: impl FnOnce(&mut Leader) -> R) -> R {
+        let mut state = self.state.lock();
+        let result = change(&mut state.leader);
+        if !state.ended && state.leader.advance().is_some() {
+            let commit = state.leader.commit();
+            self.progress
+                .send_modify(|progress| progress.commit = commit);
+        }
+        // Also when nothing was committed: a waiting commit may be blocked
+        // now, or no longer.
+        self.moved.notify_all();
+        result
+    }
+
+    /// Takes in a fetch and decides the answer; `epochs` are those of the
+    /// leader's log. The caller has checked the peer and its membership.
+    pub(super) fn fetch(&self, epochs: &EpochHistory, fetch: &Fetch) -> FetchDecision {
+        self.with(|leader| leader.fetch(epochs, fetch))
+    }
+
+    /// See [`Leader::add`].
+    pub(super) fn add(
+        &self,
+        node: &knotrel_cluster::ClusterNodeId,
+    ) -> Result<Change, ChangeRefused> {
+        self.with(|leader| leader.add(node))
+    }
+
+    /// See [`Leader::observe`].
+    pub(super) fn observe(&self, set: InSyncSet) {
+        self.with(|leader| leader.observe(set));
+    }
+
+    /// Ends every wait without a commit: the node lost the claim, or stops.
+    /// Nothing is committed through this value afterwards.
+    pub(crate) fn end(&self) {
+        self.state.lock().ended = true;
+        self.moved.notify_all();
+    }
+}
+
+impl CommitGate for Commits {
+    fn epoch(&self) -> u64 {
+        self.epoch.get()
+    }
+
+    fn accepts_writes(&self) -> bool {
+        let state = self.state.lock();
+        !state.ended && state.leader.accepts_writes()
+    }
+
+    fn commit(&self, end: CommitPosition, waiting: &mut Waiting<'_>) -> bool {
+        self.with(|leader| leader.synced(end));
+        // After the lock: a fetch must find the records it is woken for.
+        self.progress
+            .send_modify(|progress| progress.synced = progress.synced.max(end));
+        let mut state = self.state.lock();
+        loop {
+            if state.leader.commit() >= Some(end) {
+                return true;
+            }
+            if state.ended {
+                return false;
+            }
+            let wait = if state.leader.accepts_writes() {
+                Wait::Confirming
+            } else {
+                Wait::Blocked
+            };
+            // Without the lock: it refuses queued writes and asks for the
+            // claim. A confirmation that arrives meanwhile is seen below.
+            let go_on = parking_lot::MutexGuard::unlocked(&mut state, || waiting(wait));
+            if state.leader.commit() >= Some(end) {
+                return true;
+            }
+            if !go_on {
+                state.ended = true;
+                return false;
+            }
+            self.moved.wait_for(&mut state, POLL);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Commits {
+    /// The leader `n1` of epoch 3 at level `in_sync`, with `min_in_sync` 2.
+    pub(crate) fn for_test(members: &[&str], synced: u64, known: u64) -> std::sync::Arc<Self> {
+        let set = Self::set_for_test(1, members);
+        let node = knotrel_cluster::ClusterNodeId::new("n1").unwrap();
+        let level = super::AckLevel::InSync { min_in_sync: 2 };
+        let (synced, known) = (CommitPosition::new(synced), CommitPosition::new(known));
+        let epoch = Epoch::new(3);
+        let leader = Leader::new(node, epoch, level, set, synced, known);
+        std::sync::Arc::new(Self::new(epoch, leader, synced))
+    }
+
+    fn set_for_test(revision: u64, members: &[&str]) -> InSyncSet {
+        let members = members
+            .iter()
+            .map(|id| knotrel_cluster::ClusterNodeId::new(*id).unwrap())
+            .collect();
+        InSyncSet {
+            revision: knotrel_cluster::Revision::new(revision),
+            members,
+        }
+    }
+
+    /// The set as etcd holds it at `revision`.
+    pub(crate) fn observe_for_test(&self, revision: u64, members: &[&str]) {
+        self.observe(Self::set_for_test(revision, members));
+    }
+
+    /// A fetch of `node`, whose copy of `log` is synced up to `end`.
+    pub(crate) fn confirm_for_test(
+        &self,
+        node: &str,
+        log: &dyn knotrel_storage::wal::LogStore,
+        end: u64,
+    ) {
+        let fetch = Fetch {
+            node: knotrel_cluster::ClusterNodeId::new(node).unwrap(),
+            epoch: self.epoch,
+            copy: super::CopyId(1),
+            end: CommitPosition::new(end),
+            epochs: log.epochs(),
+        };
+        assert_eq!(self.fetch(&log.epochs(), &fetch), FetchDecision::Records);
+    }
+
+    /// Asks etcd to add `node`; the answer is still to come.
+    pub(crate) fn add_for_test(&self, node: &str) {
+        self.add(&knotrel_cluster::ClusterNodeId::new(node).unwrap())
+            .unwrap();
+    }
+
+    /// The synced and the commit position that a fetch is answered with.
+    pub(crate) fn progress_for_test(&self) -> (u64, Option<u64>) {
+        let progress = *self.progress().borrow();
+        (
+            progress.synced.get(),
+            progress.commit.map(CommitPosition::get),
+        )
+    }
+}

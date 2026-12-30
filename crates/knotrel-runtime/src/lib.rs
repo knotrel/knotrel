@@ -111,6 +111,7 @@ mod graph;
 mod id;
 mod record;
 mod registry;
+mod replicate;
 mod residency;
 mod snapshot;
 mod sync;
@@ -145,6 +146,7 @@ pub use registry::{
     CreateError, DeleteError, DeletedWhileLoading, FencingError, GraphEntry, GraphPage, ImportBusy,
     ImportPermit, LoadingGraph, LookupError, Runtime, RuntimeConfig, UpdateError,
 };
+pub use replicate::{CommitGate, Wait, Waiting};
 pub use residency::{
     EvictionReport, Footprint, GraphKey, GraphLoader, Growth, LoadError, MemoryError, Residency,
     ResidencyError, ResidencyState, WriteError,

@@ -230,6 +230,9 @@ pub enum Refusal {
     /// The graph's copy is quarantined and is never served (ADR 0026
     /// decision 5).
     Quarantined,
+    /// The graph is replicated and too few of its nodes are in sync, or it is
+    /// not known yet which of its records are committed (ADR 0056).
+    Unreplicated,
 }
 
 impl fmt::Display for Refusal {
@@ -239,6 +242,7 @@ impl fmt::Display for Refusal {
             Self::Unavailable => "this node cannot answer for the graph",
             Self::DeadlinePassed => "this node's lease deadline has passed",
             Self::Quarantined => "the graph's copy is quarantined",
+            Self::Unreplicated => "too few nodes of the graph are in sync",
         })
     }
 }
@@ -356,10 +360,24 @@ mod tests {
         sync: Option<(Instant, u64)>,
         /// Whether its groups are planned (ADR 0049).
         plans: bool,
+        /// What the wait for the replicas does (ADR 0056).
+        replicas: Option<Replicas>,
+    }
+
+    type Replicas = Arc<parking_lot::Mutex<dyn FnMut(&mut crate::Waiting<'_>) -> bool + Send>>;
+
+    fn replicate(
+        replicas: Option<&Replicas>,
+        waiting: &mut crate::Waiting<'_>,
+    ) -> Result<(), String> {
+        match replicas {
+            Some(replicas) if !(replicas.lock())(waiting) => Err("unconfirmed".into()),
+            _ => Ok(()),
+        }
     }
 
     /// The commit of a planned run: the clock's move during its sync.
-    struct CounterPlan(Arc<ManualClock>, Option<(Instant, u64)>);
+    struct CounterPlan(Arc<ManualClock>, Option<(Instant, u64)>, Option<Replicas>);
 
     impl crate::GroupPlan<Counter> for CounterPlan {
         fn persist(&mut self) -> Result<(), String> {
@@ -376,6 +394,18 @@ mod tests {
 
         fn diverged(&self) -> String {
             "diverged".into()
+        }
+
+        fn is_replicated(&self) -> bool {
+            self.2.is_some()
+        }
+
+        fn replicate(&mut self, waiting: &mut crate::Waiting<'_>) -> Result<(), String> {
+            replicate(self.2.as_ref(), waiting)
+        }
+
+        fn unconfirmed(&self) -> String {
+            "unconfirmed".into()
         }
     }
 
@@ -416,9 +446,15 @@ mod tests {
             Ok(())
         }
 
+        fn replicate(&mut self, waiting: &mut crate::Waiting<'_>) -> Result<(), String> {
+            replicate(self.replicas.clone().as_ref(), waiting)
+        }
+
         fn plan_group(&self) -> Option<Box<dyn crate::GroupPlan<Self>>> {
-            self.plans
-                .then(|| Box::new(CounterPlan(Arc::clone(&self.clock), self.sync)) as _)
+            self.plans.then(|| {
+                let clock = Arc::clone(&self.clock);
+                Box::new(CounterPlan(clock, self.sync, self.replicas.clone())) as _
+            })
         }
     }
 
@@ -454,6 +490,7 @@ mod tests {
                 clock: self.clock.clone(),
                 sync: None,
                 plans: false,
+                replicas: None,
             }
         }
 
@@ -764,6 +801,140 @@ mod tests {
         assert!(!graph.is_failed());
     }
 
+    /// A graph whose commits wait in `replicas`.
+    fn replicated(
+        fixture: &Fixture,
+        plans: bool,
+        replicas: impl FnMut(&mut crate::Waiting<'_>) -> bool + Send + 'static,
+    ) -> GraphHandle<Counter> {
+        let graph = fixture.owned(1, 1_000);
+        let replicas: Replicas = Arc::new(parking_lot::Mutex::new(replicas));
+        graph
+            .write_now(|c| (c.plans, c.replicas) = (plans, Some(replicas)))
+            .unwrap();
+        graph
+    }
+
+    /// A commit that outlives the lease is shown once the same claim is
+    /// renewed (ADR 0056 decision 1).
+    #[test]
+    fn a_replicated_run_waits_for_a_renewal_of_its_claim() {
+        let fixture = Fixture::new();
+        let clock = fixture.clock.clone();
+        let graph = replicated(&fixture, true, move |waiting| {
+            clock.advance(1_000);
+            waiting(crate::Wait::Confirming)
+        });
+        let writer = job(&graph);
+        let writer = std::thread::spawn(move || writer.write_planned_fenced(&(), Increment));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!writer.is_finished());
+        assert_eq!(graph.raw_counts(), (0, 0), "not shown without a lease");
+        fixture.grant(&graph, 1, 5_000);
+        assert_eq!(writer.join().unwrap(), Ok(1));
+        assert!(!graph.is_failed());
+    }
+
+    /// The claim is lost while a run waits: the run is never shown, its
+    /// outcome is unknown, and the graph is failed.
+    #[test]
+    fn a_replicated_run_is_never_shown_by_a_node_that_lost_the_claim() {
+        // Lost during the wait, or just after the commit.
+        for committed in [false, true] {
+            for plans in [false, true] {
+                let fixture = Fixture::new();
+                let provider = fixture.provider.clone();
+                let next = OwnershipLease::new(2, fixture.clock.at(1_000));
+                let id = Arc::new(parking_lot::Mutex::new(None::<GraphId>));
+                let graph = replicated(&fixture, plans, {
+                    let id = Arc::clone(&id);
+                    move |waiting| {
+                        let id = id.lock().clone().unwrap();
+                        provider.set(&id, Ownership::Owned(next));
+                        let go_on = waiting(crate::Wait::Confirming);
+                        assert!(!go_on, "another epoch");
+                        committed
+                    }
+                });
+                *id.lock() = Some(graph.id().clone());
+                let answer = job(&graph).write_planned_fenced(&(), Increment);
+                if !plans && committed {
+                    // Applied before its commit, as every locked run.
+                    assert_eq!(answer, Err(FencedError::Unconfirmed(1)));
+                    continue;
+                }
+                let unconfirmed = GroupWriteError::Commit("unconfirmed".to_owned());
+                assert_eq!(answer, Err(FencedError::Job(unconfirmed)));
+                assert!(graph.is_failed());
+                assert_eq!(job_refused(&graph), None);
+            }
+        }
+    }
+
+    /// The fence's refusal at admission, `None` if admission refuses for
+    /// another reason or not at all.
+    fn job_refused(graph: &GraphHandle<Counter>) -> Option<Refusal> {
+        match graph.admit(Lane::Shared) {
+            Err(AdmitError::Fenced(refusal)) => Some(refusal),
+            _ => None,
+        }
+    }
+
+    /// Behind a blocked commit, queued writes are refused at once. Reads go on
+    /// if the run is planned, and are refused if it holds the lock.
+    #[test]
+    fn a_blocked_commit_refuses_the_writes_behind_it() {
+        for plans in [false, true] {
+            let fixture = Fixture::new();
+            let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let graph = replicated(&fixture, plans, {
+                let open = Arc::clone(&open);
+                move |waiting| {
+                    while !open.load(Ordering::SeqCst) {
+                        assert!(waiting(crate::Wait::Blocked));
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    true
+                }
+            });
+            let (first, second, reader) = (job(&graph), job(&graph), job(&graph));
+            let writer = std::thread::spawn(move || first.write_planned_fenced(&(), Increment));
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                second.write_planned_fenced(&(), Increment),
+                Err(FencedError::Refused(Refusal::Unreplicated))
+            );
+            if plans {
+                assert_eq!(reader.read_fenced(&(), |c| c.value), Ok(0));
+                assert_eq!(job_refused(&graph), None);
+            } else {
+                assert_eq!(job_refused(&graph), Some(Refusal::Unreplicated));
+            }
+            open.store(true, Ordering::SeqCst);
+            assert_eq!(writer.join().unwrap(), Ok(1));
+            assert_eq!(job_refused(&graph), None);
+            assert_eq!(value(&graph), 1);
+        }
+    }
+
+    #[test]
+    fn a_withheld_graph_refuses_everything_but_keeps_its_owner_answer() {
+        let fixture = Fixture::new();
+        let graph = fixture.owned(1, 1_000);
+        let admitted = job(&graph);
+        graph.withhold(true);
+        assert_eq!(job_refused(&graph), Some(Refusal::Unreplicated));
+        assert_eq!(
+            admitted.read_fenced(&(), |c| c.value),
+            Err(FencedError::Refused(Refusal::Unreplicated))
+        );
+        fixture.provider.set(graph.id(), Ownership::NotOwned);
+        assert_eq!(job_refused(&graph), Some(Refusal::NotOwned));
+        fixture.grant(&graph, 1, 1_000);
+        graph.withhold(false);
+        assert_eq!(admitted.read_fenced(&(), |c| c.value), Ok(0));
+    }
+
     #[test]
     fn a_refused_group_runs_no_batch_and_commits_nothing() {
         let fixture = Fixture::new();
@@ -974,6 +1145,7 @@ mod tests {
             clock: clock.clone(),
             sync: None,
             plans: false,
+            replicas: None,
         };
         let graph = runtime
             .create(&TenantId::new("acme").unwrap(), limits(), counter)

@@ -315,6 +315,9 @@ pub(crate) enum ErrorCode {
     /// The release of a copy is refused (cluster mode, experimental, new in
     /// 1.9).
     ReleaseRefused,
+    /// Too few nodes of a replicated graph are in sync (cluster mode,
+    /// experimental, new in 1.9).
+    ReplicationUnavailable,
     RequestTimeout,
     SelfLoop,
     SequenceExhausted,
@@ -345,7 +348,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 91] = [
+    pub(crate) const ALL: [Self; 92] = [
         Self::AdoptionNotAssigned,
         Self::AdoptionRefused,
         Self::AuthorityMismatch,
@@ -414,6 +417,7 @@ impl ErrorCode {
         Self::PreconditionFailed,
         Self::RateLimited,
         Self::ReleaseRefused,
+        Self::ReplicationUnavailable,
         Self::RequestTimeout,
         Self::SelfLoop,
         Self::SequenceExhausted,
@@ -509,6 +513,7 @@ impl ErrorCode {
             Self::PreconditionFailed => "precondition_failed",
             Self::RateLimited => "rate_limited",
             Self::ReleaseRefused => "release_refused",
+            Self::ReplicationUnavailable => "replication_unavailable",
             Self::RequestTimeout => "request_timeout",
             Self::SelfLoop => "self_loop",
             Self::SequenceExhausted => "sequence_exhausted",
@@ -2445,13 +2450,15 @@ pub(crate) fn service_error_on(target: &Target, error: ServiceError) -> Response
 /// The answer of a job that a node in cluster mode did not serve
 /// (ADR 0027): 503 `graph_owner_unavailable` when nothing was applied, 503
 /// `commit_unconfirmed` when a write was applied without a confirmed lease,
-/// 503 `graph_moving` when a write was refused in a move's cutover.
+/// 503 `graph_moving` when a write was refused in a move's cutover, 503
+/// `replication_unavailable` when too few replicas are in sync.
 pub(crate) fn cluster_refusal(refusal: crate::service::ClusterRefusal) -> Response {
     match refusal {
         crate::service::ClusterRefusal::OwnerUnavailable => crate::cluster::owner_unavailable(),
         crate::service::ClusterRefusal::Moving { retry_after } => {
             crate::cluster::moving(retry_after)
         }
+        crate::service::ClusterRefusal::Unreplicated => crate::cluster::unreplicated(),
         crate::service::ClusterRefusal::CommitUnconfirmed => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::CommitUnconfirmed,
@@ -3507,6 +3514,7 @@ mod tests {
                 "precondition_failed",
                 "rate_limited",
                 "release_refused",
+                "replication_unavailable",
                 "request_timeout",
                 "self_loop",
                 "sequence_exhausted",

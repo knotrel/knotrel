@@ -697,10 +697,17 @@ pub(crate) enum ClusterRefusal {
         /// The advised wait before a retry.
         retry_after: Duration,
     },
+    /// Too few nodes of the replicated graph are in sync, or a new leader
+    /// does not know yet what is committed: nothing was applied (HTTP 503
+    /// `replication_unavailable`, ADR 0056).
+    Unreplicated,
 }
 
 /// The cluster answer of a fencing refusal: nothing ran.
-pub(crate) fn fenced_refusal(_refusal: knotrel_runtime::Refusal) -> ClusterRefusal {
+pub(crate) fn fenced_refusal(refusal: knotrel_runtime::Refusal) -> ClusterRefusal {
+    if refusal == knotrel_runtime::Refusal::Unreplicated {
+        return ClusterRefusal::Unreplicated;
+    }
     // `NotOwned` cannot be told apart from the other refusals without the
     // catalog; the next request is routed from it (421 or 503).
     ClusterRefusal::OwnerUnavailable
@@ -896,6 +903,18 @@ impl knotrel_runtime::GroupCommit for GraphState {
         self.durable
             .as_mut()
             .map_or(Ok(()), |log| log.sync().map(drop))
+    }
+
+    fn accepts_writes(&self) -> bool {
+        self.durable
+            .as_ref()
+            .is_none_or(knotrel_runtime::DurableLog::accepts_writes)
+    }
+
+    fn replicate(&mut self, waiting: &mut knotrel_runtime::Waiting<'_>) -> Result<(), Self::Error> {
+        self.durable
+            .as_mut()
+            .map_or(Ok(()), |log| log.replicate(waiting))
     }
 
     fn plan_group(&self) -> Option<Box<dyn knotrel_runtime::GroupPlan<Self>>> {
@@ -1210,7 +1229,7 @@ impl GraphState {
                 operations: encoded,
                 idempotency: stamp,
                 outcomes: crate::durable::encode_outcomes(&outcomes),
-                epoch: 0,
+                epoch: log.record_epoch(),
             };
             // An error fails the log; the group's commit reports it.
             let _ = log.stage(record);
@@ -3914,6 +3933,14 @@ impl Service {
                 Err(FencedError::Job(knotrel_runtime::GroupWriteError::Memory(error))) => {
                     Err(service.refuse_growth(error))
                 }
+                Err(FencedError::Job(knotrel_runtime::GroupWriteError::Commit(error)))
+                    if error.is_unconfirmed() =>
+                {
+                    tracing::warn!(
+                        "this node lost the graph while a commit was waiting for the replicas"
+                    );
+                    Err(ServiceError::Cluster(ClusterRefusal::CommitUnconfirmed))
+                }
                 Err(FencedError::Job(knotrel_runtime::GroupWriteError::Commit(error))) => {
                     tracing::error!(%error, "durable graph failed: commit failed; serving nothing until recovered from disk");
                     Err(ServiceError::DurabilityFailed)
@@ -4782,6 +4809,7 @@ impl Service {
             let result = job.read_fenced(&timer, work).map_err(|error| match error {
                 // Not served: the value may come from a superseded owner.
                 FencedError::Job(GraphUnavailable) => service.refuse_failed(),
+                FencedError::Refused(refusal) => ServiceError::Cluster(fenced_refusal(refusal)),
                 _ => ServiceError::Cluster(ClusterRefusal::OwnerUnavailable),
             })?;
             lifecycle.check_worker_post_lock_hook();

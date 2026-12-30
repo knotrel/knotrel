@@ -309,6 +309,24 @@ pub(crate) struct GraphCell<S> {
     fencing: Option<Fencing>,
     /// Set once by [`GraphHandle::quarantine`]; never cleared.
     quarantined: AtomicBool,
+    /// Why the graph is withheld for replication: [`WITHHELD`] and
+    /// [`BLOCKED_COMMIT`]; 0 when it is not.
+    withheld: AtomicU8,
+}
+
+/// The embedder withholds the graph ([`GraphHandle::withhold`]).
+const WITHHELD: u8 = 1;
+/// A run holds the exclusive lock while its commit is blocked.
+const BLOCKED_COMMIT: u8 = 2;
+
+/// Whether a graph can still commit under a lease accepted earlier.
+pub(crate) enum Standing {
+    /// Yes, and this is the lease now.
+    Valid(Ticket),
+    /// The claim is the same, but the lease must be renewed first.
+    Lapsed,
+    /// No: the claim is lost, or the graph is failed, quarantined or deleted.
+    Lost,
 }
 
 /// How a cell starts.
@@ -390,6 +408,7 @@ impl<S> GraphCell<S> {
             group: crate::commit::Group::default(),
             fencing,
             quarantined: AtomicBool::new(false),
+            withheld: AtomicU8::new(0),
         }
     }
 
@@ -399,9 +418,60 @@ impl<S> GraphCell<S> {
         if self.quarantined.load(Ordering::Acquire) {
             return Err(Refusal::Quarantined);
         }
-        match &self.fencing {
-            None => Ok(None),
-            Some(fencing) => fencing.check(&self.id).map(Some),
+        let ticket = match &self.fencing {
+            None => None,
+            Some(fencing) => Some(fencing.check(&self.id)?),
+        };
+        if self.withheld.load(Ordering::Acquire) != 0 {
+            return Err(Refusal::Unreplicated);
+        }
+        Ok(ticket)
+    }
+
+    /// [`Self::fence_check`] for a run of queued writes on `state`.
+    pub(crate) fn fence_check_write(&self, state: &S) -> Result<Ticket, Refusal>
+    where
+        S: crate::commit::GroupCommit,
+    {
+        let ticket = self.fence_check()?;
+        if state.accepts_writes() {
+            Ok(ticket)
+        } else {
+            Err(Refusal::Unreplicated)
+        }
+    }
+
+    /// Whether a run that started under `ticket` can still commit.
+    pub(crate) fn standing(&self, ticket: Ticket) -> Standing {
+        if self.quarantined.load(Ordering::Acquire)
+            || self.failed_flag()
+            || self.lifecycle.load(Ordering::Acquire) == DELETING
+        {
+            return Standing::Lost;
+        }
+        let (Some(fencing), Some(accepted)) = (&self.fencing, ticket) else {
+            return Standing::Valid(ticket);
+        };
+        match fencing.check(&self.id) {
+            Ok(lease) if lease.epoch == accepted.epoch => Standing::Valid(Some(lease)),
+            Err(Refusal::DeadlinePassed) => Standing::Lapsed,
+            // An ownership that cannot be answered has lost its lease, and
+            // the claim with it.
+            _ => Standing::Lost,
+        }
+    }
+
+    /// Refuses new work, or no longer, because the commit of a locked run is
+    /// blocked.
+    pub(crate) fn withhold_for_commit(&self, blocked: bool) {
+        self.set_withheld(BLOCKED_COMMIT, blocked);
+    }
+
+    fn set_withheld(&self, reason: u8, on: bool) {
+        if on {
+            self.withheld.fetch_or(reason, Ordering::AcqRel);
+        } else {
+            self.withheld.fetch_and(!reason, Ordering::AcqRel);
         }
     }
 
@@ -924,6 +994,14 @@ impl<S> GraphHandle<S> {
     /// Lock-free.
     pub fn is_quarantined(&self) -> bool {
         self.cell().is_quarantined()
+    }
+
+    /// Refuses every new job on the graph with [`Refusal::Unreplicated`]
+    /// while `withheld`: for a new leader that does not know yet which of the
+    /// graph's records are committed (ADR 0056 decision 5). Jobs that hold
+    /// the graph lock already are not affected.
+    pub fn withhold(&self, withheld: bool) {
+        self.cell().set_withheld(WITHHELD, withheld);
     }
 
     /// Whether ownership fencing applies to the graph: fencing is enabled

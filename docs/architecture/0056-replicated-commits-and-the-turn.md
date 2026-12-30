@@ -247,6 +247,22 @@ Added on 2026-12-30 with step 3, the control plane:
 - **Capability gate.** The check is in place, but no node states a protocol
   version until step 4 serves the fetch route.
 
+Added on 2026-12-30 with the first half of step 4, the replicated commit:
+
+- **The lease at the commit.** A commit may outlive the lease under which its
+  group was planned. Before the group is applied, the leader checks its claim
+  again: the same epoch with a renewed deadline is enough, because no other
+  node can have led in between. If the deadline has passed and the epoch is the
+  same, it waits for the renewal.
+- **A wait that ends without a commit fails the graph on this node.** Its log
+  holds records whose outcome only a later leader decides, so nothing is served
+  until the graph is recovered.
+- **Reads behind a blocked commit of decision 3** are refused when they arrive.
+  Those that already wait for the lock wait until the commit or their own
+  deadline.
+- **Epochs after replication ends.** New records go on carrying the newest
+  epoch in the log.
+
 ## Alternatives considered
 
 - **Keep the write lock until the replicas confirm,** as accepted. Every query
