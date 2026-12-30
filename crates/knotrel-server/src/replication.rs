@@ -19,6 +19,7 @@
     expect(dead_code, reason = "called from step 5 of ADR 0056 on")
 )]
 
+pub(crate) mod aside;
 pub(crate) mod commit;
 pub(crate) mod follow;
 pub(crate) mod follower;
@@ -37,6 +38,8 @@ pub(crate) mod wire;
 
 #[cfg(test)]
 mod checker;
+#[cfg(test)]
+mod lost_leader_tests;
 #[cfg(test)]
 mod members_tests;
 #[cfg(test)]

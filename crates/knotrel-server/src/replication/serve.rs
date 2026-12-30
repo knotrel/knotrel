@@ -73,6 +73,9 @@ pub(crate) struct Leading {
     setting: tokio::sync::Mutex<()>,
     /// The promotions asked of this node.
     pub(super) promotions: super::promote::Promotions,
+    /// The graphs whose replica copy here had no catalog entry when the whole
+    /// catalog was last read.
+    pub(crate) orphans: Mutex<Vec<String>>,
     /// The planned switchovers to this node's replicas.
     pub(crate) switchovers: super::switchover::Switchovers,
 }

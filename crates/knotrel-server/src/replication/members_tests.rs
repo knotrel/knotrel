@@ -305,6 +305,53 @@ async fn a_restarted_leader_serves_once_its_log_is_committed() {
     assert_eq!(nodes.read(30).await, ok);
 }
 
+/// A leader that loses its claim while a write waits for a replica does not
+/// know whether the write counts. Once it has the claim again it reads the
+/// graph from its files, and the replica's return settles the write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_graph_that_failed_in_a_commit_is_served_again() {
+    let ok = (StatusCode::OK, json!(true));
+    let mut nodes = Nodes::new(IN_SYNC).await;
+    nodes.members_are(&["n1", "n2"]).await;
+    nodes.n2.crash().await;
+    let plane = nodes.plane.connect();
+    let epoch = async || {
+        plane
+            .graph(nodes.graph())
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .epoch
+    };
+    let before = epoch().await;
+    let lost = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let node = plane.node(n("n1")).await.unwrap().unwrap();
+        plane.revoke_lease(node.value.lease).await.unwrap();
+    };
+    let ((status, code), ()) = tokio::join!(nodes.write(20), lost);
+    assert_eq!(
+        (status, code),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("commit_unconfirmed"))
+    );
+    let service = nodes.n1.node().service.clone();
+    let failed = || {
+        let id = crate::graphs::graph_id(&nodes.id).unwrap();
+        let tenant = knotrel_runtime::TenantId::local_default();
+        service.runtime().get(&tenant, &id).unwrap().is_failed()
+    };
+    eventually(async || epoch().await > before && !failed()).await;
+    assert_ne!(nodes.read(20).await, ok, "no other copy has it yet");
+    drop(service);
+
+    nodes.n2.restart().await;
+    eventually(async || nodes.read(20).await == ok).await;
+    assert_eq!(nodes.read(10).await, ok);
+    link(nodes.n1.node(), &nodes.id, 30).await;
+    assert_eq!(nodes.read(30).await, ok);
+}
+
 /// A write that waits for a replica does not keep a deleted graph.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replicated_graph_can_be_deleted() {

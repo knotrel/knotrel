@@ -5957,7 +5957,7 @@ components:
           description: Whether acknowledged writes after `position` may be lost.
     ClusterCopyList:
       type: object
-      required: [node, copies]
+      required: [node, copies, set_aside]
       properties:
         node:
           type: string
@@ -5966,6 +5966,32 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ClusterCopy'
+        set_aside:
+          type: array
+          description: New in 1.9. What the node keeps of replicas that it no longer uses.
+          items:
+            $ref: '#/components/schemas/ClusterSetAside'
+    ClusterSetAside:
+      type: object
+      description: New in 1.9. Files of a replica that are never read back into a graph.
+      required: [id, kind, path, bytes]
+      properties:
+        id:
+          type: string
+          description: The graph.
+        kind:
+          type: string
+          enum: [writes, replica, orphan]
+          description: >-
+            `writes`: writes that the graph's new owner did not have. `replica`: a whole replica that
+            had more writes than the new owner. `orphan`: the replica of a graph that was not in the
+            cluster catalog when the node started.
+        path:
+          type: string
+          description: The file or directory, relative to the node's data directory.
+        bytes:
+          type: integer
+          minimum: 0
     ClusterCopy:
       type: object
       required: [id, tenant, state, recorded_by, epoch]

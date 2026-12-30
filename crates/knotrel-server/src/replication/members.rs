@@ -20,13 +20,16 @@ use knotrel_cluster::{
     ReplicaAck, ReplicaSet, ReplicaSetChange, Versioned,
 };
 
-use knotrel_runtime::CommitGate as _;
+use knotrel_runtime::{CommitGate as _, GraphHandle, TenantId};
+use knotrel_storage::backup::BackupKind;
 use knotrel_storage::wal::CommitPosition;
 
 use super::AckLevel;
 use super::commit::Commits;
 use super::leader::{Change, InSyncSet, Leader};
 use super::serve::{Led, leads};
+use crate::ServerConfig;
+use crate::backup::replace::current_graph;
 use crate::cluster::{ClusterNode, audit};
 use crate::service::{GraphState, Service, WeakService};
 
@@ -55,17 +58,17 @@ pub(crate) enum Start {
 
 /// Starts leading the replicated graphs that this node claims, in cluster
 /// mode with background tasks.
-pub(crate) fn start(service: &Service) {
+pub(crate) fn start(service: &Service, config: &ServerConfig) {
     if !service.cluster().is_some_and(ClusterNode::runs_background) {
         return;
     }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(run(service.downgrade()));
+        handle.spawn(run(service.downgrade(), config.clone()));
     }
 }
 
 /// Leads each graph that this node claimed.
-async fn run(service: WeakService) {
+async fn run(service: WeakService, config: ServerConfig) {
     loop {
         let Some(service) = service.upgrade() else {
             return;
@@ -73,7 +76,7 @@ async fn run(service: WeakService) {
         let cluster = service.cluster().expect("only a cluster has replicas");
         for (graph, epoch, known) in cluster.leading().to_lead() {
             let start = known.map_or(Start::Claimed, Start::Promoted);
-            match lead_claimed(&service, cluster, &graph, epoch, start).await {
+            match lead_claimed(&service, cluster, &config, &graph, epoch, start).await {
                 Ok(()) => cluster.leading().settled(&graph, epoch),
                 Err(reason) => {
                     if cluster.leading().failed(&graph, epoch) {
@@ -97,9 +100,10 @@ async fn run(service: WeakService) {
 async fn lead_claimed(
     service: &Service,
     cluster: &ClusterNode,
+    config: &ServerConfig,
     graph: &GraphId,
     epoch: Epoch,
-    start: Start,
+    mut start: Start,
 ) -> Result<(), String> {
     let entry = cluster.entry(graph.clone()).await;
     let entry = entry.map_err(|error| error.to_string())?;
@@ -113,7 +117,50 @@ async fn lead_claimed(
         // A later claim is on its way.
         return Ok(());
     }
+    let tenant = crate::cluster::runtime_tenant(&entry.value.tenant);
+    let handle = crate::graphs::graph_id(graph.as_str())
+        .and_then(|id| service.runtime().get(&tenant, &id).ok());
+    if let Some(handle) = handle.filter(GraphHandle::is_failed) {
+        // Its log closes with the last user of the earlier leadership.
+        if let Some(commit) = cluster.leading().remove(graph) {
+            start = Start::Promoted(commit);
+        }
+        read_again(cluster, config, &tenant, handle).await?;
+    }
     lead(service, cluster, &entry, start).await
+}
+
+/// Reads a graph that failed again from its files, as a restart would. A
+/// commit that ended without its replicas fails the graph: the log has
+/// records that the state does not (ADR 0056 decision 5).
+async fn read_again(
+    cluster: &ClusterNode,
+    config: &ServerConfig,
+    tenant: &TenantId,
+    handle: GraphHandle<GraphState>,
+) -> Result<(), String> {
+    let data_dir = cluster.data_dir().clone();
+    let graph = current_graph(data_dir.catalog(), &handle, tenant, BackupKind::Durable)
+        .map_err(|_| "the local catalog does not have the graph")?;
+    let settings = crate::persistence::settings(config, &graph)?;
+    let config = config.clone();
+    let id = handle.id().clone();
+    let rebuilt = tokio::task::spawn_blocking(move || {
+        handle.rebuild_failed(|state| {
+            state.close_failed().map_err(|error| error.to_string())?;
+            *state = crate::durable::open(&graph, &settings, &config)?;
+            Ok::<_, String>(())
+        })
+    });
+    rebuilt
+        .await
+        .map_err(|error| error.to_string())?
+        .transpose()?;
+    tracing::info!(
+        graph_id = id.as_str(),
+        "a failed graph was read again from its files"
+    );
+    Ok(())
 }
 
 /// Commits the graph of `entry` through its replicas from now on, and starts

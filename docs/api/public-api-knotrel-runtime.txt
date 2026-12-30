@@ -762,6 +762,7 @@ pub fn knotrel_runtime::GraphHandle::quarantine(&self) -> bool
 #[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::raw_read(&self) -> impl core::ops::deref::Deref<Target = S> + '_
 #[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::raw_write(&self) -> impl core::ops::deref::DerefMut<Target = S> + '_
 pub fn knotrel_runtime::GraphHandle::read_now<R>(&self, work: impl core::ops::function::FnOnce(&S) -> R) -> core::result::Result<R, knotrel_runtime::GraphUnavailable>
+pub fn knotrel_runtime::GraphHandle::rebuild_failed<E>(&self, rebuild: impl core::ops::function::FnOnce(&mut S) -> core::result::Result<(), E>) -> core::option::Option<core::result::Result<(), E>>
 pub fn knotrel_runtime::GraphHandle::record(&self) -> knotrel_runtime::GraphRecord
 pub fn knotrel_runtime::GraphHandle::residency(&self) -> knotrel_runtime::Residency
 pub fn knotrel_runtime::GraphHandle::residency_state(&self) -> knotrel_runtime::ResidencyState

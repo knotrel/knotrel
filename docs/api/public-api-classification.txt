@@ -7181,6 +7181,7 @@ experimental knotrel_runtime::DurableLog::record_epoch
 experimental knotrel_runtime::DurableLog::replicate
 experimental knotrel_runtime::DurableLog::replicate_through
 internal     knotrel_runtime::GraphHandle::queued_writes
+experimental knotrel_runtime::GraphHandle::rebuild_failed
 experimental knotrel_runtime::GraphHandle::withhold
 experimental knotrel_runtime::GraphHandle::write_withheld
 experimental knotrel_runtime::GroupCommit::accepts_writes

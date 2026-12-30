@@ -90,7 +90,7 @@ use crate::graphs::{
 use crate::service::{GraphState, Service};
 
 pub(crate) mod discovery;
-mod replace;
+pub(crate) mod replace;
 mod share;
 pub(crate) use replace::replace;
 pub(crate) use share::{Share, resolve as resolve_share};
