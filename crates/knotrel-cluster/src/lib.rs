@@ -130,6 +130,7 @@
 //!         registration: registration.revision,
 //!         room: Room { graphs: Some(1), bytes: None },
 //!     },
+//!     replica_set: None,
 //!     now_ms: 1_700_000_000_000,
 //! }))?;
 //! assert!(matches!(created, CreateOutcome::Created(_)));

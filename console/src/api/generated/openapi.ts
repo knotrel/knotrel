@@ -555,6 +555,11 @@ export interface paths {
      *     drained (`POST /v1/cluster/nodes/{node}/drain`): a draining node places persisted graphs
      *     on other nodes, and answers 503 `graph_owner_unavailable` for other graphs, or when no
      *     other node has room.
+     *
+     *     **Replicas** (cluster mode, experimental, new in 1.9). With `replication`, a `durable`
+     *     graph is created with its replicas, on the receiving node, or not at all. At `in_sync`,
+     *     writes answer 503 `replication_unavailable` until enough replicas have joined, moments
+     *     later.
      */
     post: operations['create_graph'];
     delete?: never;
@@ -1968,6 +1973,13 @@ export interface components {
        * @enum {string}
        */
       residency?: 'resident' | 'bounded';
+      /** @description Cluster mode, experimental, new in 1.9. The replicas that a `durable` graph is created with. `null` or `replicas` 0 is the same as leaving it out. It can be changed later with `PATCH /v1/graphs/{graph_id}`. */
+      replication?: {
+        replicas?: number | null;
+        /** @enum {string|null} */
+        ack?: 'in_sync' | 'leader' | null;
+        min_in_sync?: number | null;
+      } | null;
     };
     /** @description JSON Merge Patch (RFC 7396) of the descriptive fields. */
     GraphPatchRequest: {
@@ -5304,7 +5316,7 @@ export interface operations {
       401: components['responses']['Unauthenticated'];
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
-      /** @description The tenant's graph quota or the server's `KNOTREL_MAX_GRAPHS` is reached (`graph_quota_exceeded`); the tenant's creation window is full (`idempotency_window_full`); persistence `snapshot`, or a `durable` graph, without `KNOTREL_DATA_DIR` (`persistence_unavailable`). With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `graph_too_large`, the new graph alone exceeds a memory budget, or `memory_budget_exceeded`, the graph's or tenant's budget has no room; nothing is changed. */
+      /** @description The tenant's graph quota or the server's `KNOTREL_MAX_GRAPHS` is reached (`graph_quota_exceeded`); the tenant's creation window is full (`idempotency_window_full`); persistence `snapshot`, or a `durable` graph, without `KNOTREL_DATA_DIR` (`persistence_unavailable`). With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `graph_too_large`, the new graph alone exceeds a memory budget, or `memory_budget_exceeded`, the graph's or tenant's budget has no room; nothing is changed. Only with `replication`, new in 1.9, and nothing was created: `mode_conflict` (the graph is not durable), `replication_unsupported`, `replication_requires_mutual_tls` or `replication_no_placement`, as for `PATCH /v1/graphs/{graph_id}`. */
       409: {
         headers: {
           [name: string]: unknown;

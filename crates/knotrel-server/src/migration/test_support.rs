@@ -157,12 +157,15 @@ impl Mutual {
 /// A password file for test nodes with etcd authentication (the in-memory
 /// control plane does not check it).
 pub(crate) fn password_file() -> PathBuf {
-    let path =
-        std::env::temp_dir().join(format!("knotrel-test-etcd-password-{}", std::process::id()));
-    if !path.exists() {
+    // Written once: tests of one process share it.
+    static WRITTEN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let written = WRITTEN.get_or_init(|| {
+        let name = format!("knotrel-test-etcd-password-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
         std::fs::write(&path, "secret\n").unwrap();
-    }
-    path
+        path
+    });
+    written.clone()
 }
 
 /// The safety-net check interval of a test node's exports by default: an
@@ -547,7 +550,7 @@ pub(crate) struct Process {
     plane: MemoryControlPlane,
     name: &'static str,
     /// Builds the node again: its options, without the data directory.
-    build: fn() -> Build,
+    build: Box<dyn Fn() -> Build + Send + Sync>,
     dir: Arc<TempDir>,
     runtime: Option<tokio::runtime::Runtime>,
     node: Option<Node>,
@@ -558,12 +561,12 @@ impl Process {
     pub(crate) async fn start(
         plane: &MemoryControlPlane,
         name: &'static str,
-        build: fn() -> Build,
+        build: impl Fn() -> Build + Send + Sync + 'static,
     ) -> Self {
         let mut process = Self {
             plane: plane.clone(),
             name,
-            build,
+            build: Box::new(build),
             dir: Arc::new(TempDir::new(name)),
             runtime: None,
             node: None,

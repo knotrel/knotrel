@@ -55,6 +55,9 @@ const MAX_BODY: usize = 1 << 20;
 /// How old the registrations may be that a certificate is checked against.
 const REGISTRATIONS_FOR: Duration = Duration::from_secs(1);
 
+/// How often a creation checks whether its graph is led.
+const LED_EVERY: Duration = Duration::from_millis(10);
+
 /// The replicated graphs that this node leads.
 #[derive(Debug, Default)]
 pub(crate) struct Leading {
@@ -116,6 +119,19 @@ impl Leading {
         };
         self.claims.lock().insert(graph.clone(), claimed);
         self.news.notify_one();
+    }
+
+    /// Notes that a withheld graph was not created here.
+    pub(crate) fn not_created(&self, graph: &GraphId) {
+        self.claims.lock().remove(graph);
+    }
+
+    /// Waits, at most `wait`, until this node leads `graph`, which it claimed.
+    pub(crate) async fn is_led(&self, graph: &GraphId, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        while self.is_waiting(graph) && Instant::now() < deadline {
+            tokio::time::sleep(LED_EVERY).await;
+        }
     }
 
     /// The claimed graphs to lead, with the epoch of the claim and the commit

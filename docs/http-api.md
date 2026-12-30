@@ -904,7 +904,7 @@ code, its status and where it comes from (the same table is in the
 | `loading` | 503 | operations in source-managed mode while a baseline loads; in a batch, every item of a 200 |
 | `memory_budget_exceeded` | 409 | operations, batch, events, `POST /v1/graphs`, import, bulk import, only with `KNOTREL_MEMORY_BUDGET`: the graph's or the tenant's [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room for the growth, or is already exceeded; nothing is applied, reads are still served (experimental, new in 1.4) |
 | `memory_busy` | 503 | operations, batch, events, `POST /v1/graphs`, import, bulk import, only with `KNOTREL_MEMORY_BUDGET`: only the global [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room now; nothing is applied; sent with `Retry-After` (experimental, new in 1.4) |
-| `mode_conflict` | 409 | every feeder route in standalone mode; bulk import: the graph is not durable (new in 1.8); `PATCH /v1/graphs/{graph_id}` with `replication`: the graph is not durable (new in 1.9) |
+| `mode_conflict` | 409 | every feeder route in standalone mode; bulk import: the graph is not durable (new in 1.8); `PATCH /v1/graphs/{graph_id}` and `POST /v1/graphs` with `replication`: the graph is not durable (new in 1.9) |
 | `node_limit_exceeded` | 422 | operations, batch items, events, import, bulk import |
 | `nothing_to_back_up` | 409 | `POST /v1/graphs/{graph_id}/backups`: the graph has no published snapshot (experimental, new in 1.4) |
 | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
@@ -912,7 +912,7 @@ code, its status and where it comes from (the same table is in the
 | `persistence_unavailable` | 409 | `POST /v1/graphs`: persistence `snapshot`, or `mode: durable`, without `KNOTREL_DATA_DIR` (experimental, new in 1.4) |
 | `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph; `PATCH`/`DELETE /v1/graphs/{graph_id}`: mismatching `If-Match` |
 | `rate_limited` | 429 | every route except probes, metrics and feeder routes, only with `KNOTREL_RATE_LIMIT`: the identity's budget is spent, or the identity table is full; sent with `Retry-After` ([rate limits](#rate-limits)) |
-| `replication_unsupported` | 409 | `PATCH /v1/graphs/{graph_id}` with `replication`: the server is not in cluster mode, or its cluster cannot replicate a graph; nothing was changed (experimental, new in 1.9) |
+| `replication_unsupported` | 409 | `PATCH /v1/graphs/{graph_id}` and `POST /v1/graphs` with `replication`: the server is not in cluster mode, or its cluster cannot replicate a graph; nothing was changed (experimental, new in 1.9) |
 | `request_timeout` | 503 | any route except the bulk import: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
 | `self_loop` | 422 | operations, batch items, events, import, bulk import |
 | `sequence_exhausted` | 409 | events: the delivery sequence cannot advance |
@@ -953,8 +953,8 @@ Codes produced only in [cluster mode](#cluster-mode-experimental-new-in-15) (exp
 - `promotion_refused` (409): new in 1.9: `POST /v1/cluster/graphs/{graph_id}/promote`: the replica cannot be made the owner; the message says why, and nothing was changed ([making a replica the owner](#making-a-replica-the-owner))
 - `release_refused` (409): new in 1.9: `POST /v1/cluster/copies/{graph_id}/release`: the copy is `foreign`, or this server's settings cannot open it; the message says why, and nothing was created
 - `replication_lagging` (503): new in 1.9: writes of a graph replicated at level `leader`: its replicas are too far behind; sent with `Retry-After`; nothing applied.
-- `replication_no_placement` (409): new in 1.9: `PATCH /v1/graphs/{graph_id}`: the replicas have no place: too few other nodes have room, or their zones are not different when they must be; nothing was changed
-- `replication_requires_mutual_tls` (409): new in 1.9: `PATCH /v1/graphs/{graph_id}`: the graph's owner runs without `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`; nothing was changed
+- `replication_no_placement` (409): new in 1.9: `PATCH /v1/graphs/{graph_id}` and `POST /v1/graphs` with `replication`: the replicas have no place: too few other nodes have room, or their zones are not different when they must be; nothing was changed
+- `replication_requires_mutual_tls` (409): new in 1.9: `PATCH /v1/graphs/{graph_id}` and `POST /v1/graphs` with `replication`: the graph's owner runs without `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`; nothing was changed
 - `replication_unavailable` (503): new in 1.9: too few nodes of a replicated graph are in sync; nothing applied.
 - `wrong_node` (421): new in 1.8, only on [control-plane layout 2](cluster-deployment.md#control-plane-layout-2): `POST` and `DELETE /v1/cluster/nodes/{node}/drain` sent to another node than `{node}`, `POST /v1/cluster/graphs/{graph_id}/move` sent to another node than the graph's owner, and `DELETE /v1/cluster/graphs/{graph_id}/move` sent to another node than the move's destination: only that node may make the change, which the message names; nothing applied
 
@@ -3615,8 +3615,9 @@ member, such as `id` or `revision`, is 422.
 ### Replicating a graph (cluster mode, experimental, new in 1.9)
 
 A replicated graph has copies on one or two other nodes, which follow its
-owner. Its `replication` is set with `PATCH /v1/graphs/{graph_id}`, in a request
-that changes nothing else:
+owner. Its `replication` is set when the graph is created, as a member of the
+body of `POST /v1/graphs`, or later with `PATCH /v1/graphs/{graph_id}`, in a
+request that changes nothing else:
 
 ```json
 {"replication": {"replicas": 1, "ack": "in_sync", "min_in_sync": 2}}
@@ -3635,6 +3636,12 @@ it. `revision` and the `ETag` do not change with it.
 - **The first copy.** Replication is on as soon as the request is answered. At
   `in_sync`, writes get 503 `replication_unavailable` until enough replicas have
   copied the graph; reads go on.
+- **At creation.** The graph is created with its replicas, on the node that
+  receives the request, or not at all. At `in_sync` no write is ever
+  acknowledged by one copy alone. A retry with the same `Idempotency-Key`
+  answers the graph it created, also if the replicas would have no place now.
+  Create a graph that you want to import in bulk without replicas, and
+  replicate it afterwards.
 - **Losing replicas.** A replica that falls behind for longer than
   `KNOTREL_CLUSTER_REPLICA_LAG_TIMEOUT_MS` no longer counts as in sync, until it
   has caught up. Below `min_in_sync`, writes get 503 `replication_unavailable`.
@@ -3654,7 +3661,7 @@ it. `revision` and the `ETag` do not change with it.
 - **Moves.** The graph [moves](#moving-a-replicated-graph) only to one of its
   replicas.
 
-Nothing changes when the request is refused:
+Nothing changes, and no graph is created, when the request is refused:
 
 | Status and code | When |
 | --- | --- |

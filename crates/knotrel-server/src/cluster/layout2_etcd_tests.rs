@@ -2256,6 +2256,7 @@ async fn a_restarted_owner_removes_its_standalone_graphs() {
                     registration: registration.revision,
                     room: knotrel_cluster::Room::UNBOUNDED,
                 },
+                replica_set: None,
                 now_ms: 0,
             });
         let refused = again.await.unwrap_err();

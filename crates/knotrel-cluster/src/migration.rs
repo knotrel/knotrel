@@ -89,6 +89,7 @@
 //!     creation: None,
 //!     tenant_max_graphs: None,
 //!     reservation: ReservationRequest { bytes: 1, registration: revisions[0], room: Room::UNBOUNDED },
+//!     replica_set: None,
 //!     now_ms: 0,
 //! }))?;
 //! let request = ClaimRequest { graph: graph.clone(), node: n1.clone(), lease: leases[0], expected_epoch: Epoch::ZERO };

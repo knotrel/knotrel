@@ -180,6 +180,7 @@ impl<C: ControlPlane> Running<C> {
                     registration: registration.revision,
                     room: Room::UNBOUNDED,
                 },
+                replica_set: None,
                 now_ms: 0,
             })
             .await
@@ -506,6 +507,7 @@ async fn check_upgraded(
                 registration: n1.cp.node(n1.id.clone()).await.unwrap().unwrap().revision,
                 room: Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         })
         .await;

@@ -344,6 +344,7 @@ async fn create(node: &Node, g: &GraphId) -> ControlPlaneResult<CreateOutcome> {
                 registration: registration.revision,
                 room: Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         })
         .await

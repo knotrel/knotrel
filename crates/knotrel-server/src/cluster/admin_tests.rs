@@ -143,6 +143,7 @@ async fn catalogue(client: &MemoryClient, graph: &str, tenant: TenantId, owner: 
                 registration,
                 room: Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         })
         .await

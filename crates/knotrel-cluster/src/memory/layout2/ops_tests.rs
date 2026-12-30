@@ -95,32 +95,34 @@ impl Fixture {
     fn active() -> Self {
         let mut fixture = Self::new();
         let (a, g) = (id("a"), gid("g"));
-        let request = NewGraph {
-            graph: g.clone(),
+        let request = fixture.new_graph(None);
+        fixture.step(&a, |view| rules::create_graph(view, request));
+        fixture.claim("a");
+        fixture.step(&a, |view| {
+            rules::activate_graph(view, &g, &id("a"), Epoch::new(1))
+        });
+        fixture
+    }
+
+    /// The creation of g by a.
+    fn new_graph(&self, replica_set: Option<ReplicaSet>) -> NewGraph {
+        let owner = id("a");
+        let registration = self.plane.reader().node(&owner).expect("registered");
+        NewGraph {
+            graph: gid("g"),
             tenant: tenant(),
             record: "r".to_owned(),
-            owner: a.clone(),
+            owner,
             creation: None,
             tenant_max_graphs: None,
             reservation: ReservationRequest {
                 bytes: 1,
-                registration: fixture
-                    .plane
-                    .reader()
-                    .node(&a)
-                    .expect("registered")
-                    .revision,
+                registration: registration.revision,
                 room: Room::UNBOUNDED,
             },
+            replica_set,
             now_ms: 0,
-        };
-        fixture.step(&a, |view| rules::create_graph(view, request));
-        fixture.claim("a");
-        let (graph, owner) = (g.clone(), a.clone());
-        fixture.step(&a, |view| {
-            rules::activate_graph(view, &graph, &owner, Epoch::new(1))
-        });
-        fixture
+        }
     }
 
     /// `x` claims g at the epoch readers show.
@@ -954,6 +956,54 @@ fn a_new_replica_is_registered_not_drained_and_not_in_sync() {
             .set_replicas(Some(replica_set(&["b"], &["a"], 1)))
             .is_ok()
     );
+}
+
+/// The set is in the first revision of the entry, and replicas join also
+/// before the creation is confirmed.
+#[test]
+fn a_graph_is_created_with_its_replicas() {
+    let mut fixture = Fixture::new();
+    let drain = Drain {
+        node: id("c"),
+        force: false,
+        requested_at_ms: 0,
+    };
+    fixture.step(&id("c"), |view| rules::mark_drain(view, drain));
+    let create = |fixture: &Fixture, set| {
+        let request = fixture.new_graph(Some(set));
+        fixture.prepare("a", |view| rules::create_graph(view, request))
+    };
+    for (set, why) in [
+        (replica_set(&["b"], &["a"], 1), "at epoch zero"),
+        (replica_set(&["b"], &["a", "b"], 0), "not in sync yet"),
+        (replica_set(&["a"], &["a"], 0), "not one of its replicas"),
+    ] {
+        refused_as_gap(create(&fixture, set), why);
+    }
+    for (node, conflict) in [
+        ("d", Conflict::NodeNotRegistered),
+        ("c", Conflict::NodeDraining),
+    ] {
+        let set = replica_set(&[node], &["a"], 0);
+        refused_as(create(&fixture, set), &conflict);
+    }
+
+    let set = replica_set(&["b"], &["a"], 0);
+    let request = fixture.new_graph(Some(set.clone()));
+    fixture.step(&id("a"), |view| rules::create_graph(view, request));
+    let created = fixture.entry();
+    let loading = (GraphState::Loading, Some(set));
+    assert_eq!((created.state, created.replica_set), loading);
+    fixture.claim("a");
+    let joined = replica_set(&["b"], &["a", "b"], 1);
+    let change = fixture.change(Some(joined.clone()));
+    fixture.step(&id("a"), |view| rules::set_replicas(view, change));
+    fixture.step(&id("a"), |view| {
+        rules::activate_graph(view, &gid("g"), &id("a"), Epoch::new(1))
+    });
+    let active = fixture.entry();
+    let confirmed = (GraphState::Active, Some(joined));
+    assert_eq!((active.state, active.replica_set), confirmed);
 }
 
 #[test]

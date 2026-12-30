@@ -1216,8 +1216,11 @@ curl -X PATCH http://n1.example:8080/v1/graphs/<graph_id> \
   -H 'content-type: application/json' -d '{"replication":{"replicas":1}}'
 ```
 
-A new graph is loaded first and replicated afterwards. The members of
-`replication`, and what the graph answers while its replicas are away, are in
+An empty graph can also be created with its replicas: put the same `replication`
+in the body of `POST /v1/graphs`, with `"mode":"durable"`. The graph is then
+created with them or not at all. A graph that you import in bulk is loaded first
+and replicated afterwards. The members of `replication`, and what the graph
+answers while its replicas are away, are in
 [Replicating a graph](http-api.md#replicating-a-graph-cluster-mode-experimental-new-in-19).
 
 | `replicas` | `ack` | A replica is lost | The owner is lost |

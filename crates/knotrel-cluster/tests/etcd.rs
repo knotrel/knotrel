@@ -114,6 +114,7 @@ async fn new_graph(cp: &EtcdControlPlane, id: &GraphId, owner: &ClusterNodeId) -
             registration: registration.revision,
             room: Room::UNBOUNDED,
         },
+        replica_set: None,
         now_ms: NOW,
     }
 }

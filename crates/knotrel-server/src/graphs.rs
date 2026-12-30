@@ -41,6 +41,7 @@ use crate::api::{ErrorCode, SimdJson, error_response};
 use crate::auth::{Action, Grant, ScopeError, graph_scope};
 use crate::graph::ServiceGraph;
 use crate::persistence::Persistence as DataDir;
+use crate::replication::setting::{NEEDS_LAYOUT_2, Refused, Setting, View};
 use crate::service::{GraphState, Service};
 use crate::{ServerConfig, ServerMode};
 
@@ -163,6 +164,9 @@ pub(crate) struct CreateBody {
     persistence: Option<String>,
     #[serde(default)]
     residency: Option<String>,
+    /// As in `PATCH /v1/graphs/{graph_id}`; `null` is the same as absent.
+    #[serde(default)]
+    replication: Option<serde_json::Value>,
 }
 
 impl<'de> Deserialize<'de> for CreateBody {
@@ -223,7 +227,7 @@ pub(crate) struct GraphResource {
     accounted_bytes: Option<String>,
     /// Only for a replicated graph.
     #[serde(skip_serializing_if = "Option::is_none")]
-    replication: Option<crate::replication::setting::View>,
+    replication: Option<View>,
 }
 
 /// Where a graph's state is (ADR 0020): its residency, its residency state
@@ -310,7 +314,7 @@ impl GraphResource {
     fn replicated_as(self, entry: &knotrel_cluster::CatalogEntry) -> Self {
         let set = entry.replica_set.as_ref();
         Self {
-            replication: set.map(crate::replication::setting::View::of),
+            replication: set.map(View::of),
             ..self
         }
     }
@@ -643,7 +647,7 @@ fn creation_patch(body: &CreateBody) -> RecordPatch {
 /// of a canonical encoding of the body (every member, length-prefixed, in a
 /// fixed order, metadata in key order). Two bodies have the same digest
 /// exactly when they are equal (up to SHA-256 collisions).
-fn creation_digest(body: &CreateBody) -> [u8; 32] {
+fn creation_digest(body: &CreateBody, replication: Option<Setting>) -> [u8; 32] {
     fn field(out: &mut Vec<u8>, value: Option<&str>) {
         match value {
             None => out.push(0),
@@ -675,6 +679,15 @@ fn creation_digest(body: &CreateBody) -> [u8; 32] {
     if let Some(residency) = &body.residency {
         field(&mut out, Some("residency"));
         field(&mut out, Some(residency));
+    }
+    // Added in 1.9 in the same way.
+    if let Some(Setting { replicas, ack }) = replication {
+        let min_in_sync = match ack {
+            knotrel_cluster::ReplicaAck::InSync { min_in_sync } => min_in_sync,
+            knotrel_cluster::ReplicaAck::Leader => 0,
+        };
+        field(&mut out, Some("replication"));
+        field(&mut out, Some(&format!("{replicas} {min_in_sync}")));
     }
     knotrel_storage::sha256(&out)
 }
@@ -741,17 +754,29 @@ pub(crate) async fn create(
         Ok(record) => record,
         Err(error) => return record_error(error),
     };
+    // Without replicas the member asks for nothing.
+    let replication = match body.replication.as_ref() {
+        Some(asked) => match Setting::merged(None, asked) {
+            Ok(setting) => Some(setting).filter(|setting| setting.replicas > 0),
+            Err(message) => return invalid(message),
+        },
+        None => None,
+    };
     if let Some(cluster) = service.cluster().cloned() {
         let request = PersistedCreation {
             tenant,
             key,
-            digest: creation_digest(&body),
+            digest: creation_digest(&body, replication),
             engine,
             kind,
             residency,
             record,
+            replication,
         };
         return create_in_cluster(service, graphs, cluster, request).await;
+    }
+    if replication.is_some() {
+        return no_cluster_to_replicate("created");
     }
     if kind.is_catalogued()
         && let Some(data_dir) = graphs.data_dir.clone()
@@ -759,11 +784,12 @@ pub(crate) async fn create(
         let request = PersistedCreation {
             tenant,
             key,
-            digest: creation_digest(&body),
+            digest: creation_digest(&body, replication),
             engine,
             kind,
             residency,
             record,
+            replication,
         };
         let graphs = Arc::clone(&graphs);
         return joined(
@@ -914,11 +940,30 @@ async fn placed_creation(
     use crate::cluster::telemetry::{Placed, Placing};
 
     let bytes = crate::residency::creation_bytes(&graphs.config, request.engine);
+    let replicas = match request.replication {
+        Some(setting) => {
+            match crate::replication::setting::at_creation(
+                &cluster,
+                &request.record,
+                bytes,
+                setting,
+            )
+            .await
+            {
+                Ok(set) => Some(set),
+                Err(refused) => {
+                    return not_replicated(&service, &graphs, &cluster, &request, refused).await;
+                }
+            }
+        }
+        None => None,
+    };
     // On control-plane layout 2 a node writes only its own keys, so it
     // cannot write an entry naming another owner (ADR 0037 decision 2): it
     // creates every graph on itself, and the operator balances with moves.
+    // A graph with replicas needs layout 2, which its transaction checks.
     let count = |placed| cluster.telemetry().placement(Placing::Create, placed);
-    if request.kind.is_catalogued() && cluster.layout2() {
+    if request.kind.is_catalogued() && (cluster.layout2() || replicas.is_some()) {
         let room = cluster.capacity().room();
         count(if room.fits(1, bytes) {
             Placed::Local
@@ -964,7 +1009,46 @@ async fn placed_creation(
         }
         count(placed);
     }
-    Ok(create_here(service, graphs, cluster, request, bytes).await)
+    Ok(create_here(service, graphs, cluster, request, bytes, replicas).await)
+}
+
+/// The answer to a creation whose graph cannot have its replicas: the graph
+/// that its key created earlier, if any, else why it was refused.
+///
+/// # Errors
+///
+/// [`CreateError::Id`] when no identifier could be generated.
+async fn not_replicated(
+    service: &Service,
+    graphs: &Graphs,
+    cluster: &crate::cluster::ClusterNode,
+    request: &PersistedCreation,
+    refused: Refused,
+) -> Result<Response, CreateError> {
+    use knotrel_cluster::CreateOutcome;
+
+    if let Some(creation) = creation_request(request) {
+        let id = GraphId::generate().map_err(CreateError::Id)?;
+        let scope = crate::cluster::cluster_tenant(&request.tenant);
+        let graph = crate::cluster::cluster_graph(&id);
+        match cluster
+            .earlier_creation(scope.clone(), graph, creation)
+            .await
+        {
+            Ok(Some(CreateOutcome::Deleted { .. })) => return Ok(not_found()),
+            Ok(Some(CreateOutcome::Created(entry) | CreateOutcome::Replay(entry))) => {
+                let wait = confirmation_wait(graphs);
+                let tenant = &request.tenant;
+                return Ok(replayed(service, cluster, tenant, &scope, &entry, wait).await);
+            }
+            Ok(None) => {}
+            Err(error) => return Ok(placement_failure(&error)),
+        }
+    }
+    Ok(replication_refused(&refused, "created").unwrap_or_else(|| {
+        tracing::warn!(?refused, "a graph with replicas was not created");
+        crate::cluster::owner_unavailable()
+    }))
 }
 
 /// The creation key of `request`, if it has one. An Idempotency-Key (1 to
@@ -1023,7 +1107,7 @@ async fn create_elsewhere(
             record,
             creation_request(request),
             bytes,
-            Some(owner),
+            crate::cluster::placement::Site::Node(owner),
         )
         .await;
     if let Err(error) = &placed {
@@ -1088,6 +1172,7 @@ async fn create_here(
     cluster: crate::cluster::ClusterNode,
     request: PersistedCreation,
     bytes: u64,
+    replicas: Option<knotrel_cluster::ReplicaSet>,
 ) -> Response {
     use knotrel_cluster::CreateOutcome;
 
@@ -1126,11 +1211,16 @@ async fn create_here(
             crate::cluster::encode_record(&record, residency),
             creation,
             bytes,
-            None,
+            crate::cluster::placement::Site::Here(replicas.clone()),
         )
         .await
     {
-        Ok(CreateOutcome::Created(_)) => {}
+        Ok(CreateOutcome::Created(entry)) => {
+            if replicas.is_some() {
+                crate::replication::setting::audited(&cluster, &entry, None);
+                withhold_new(&service, &cluster, &tenant, &id);
+            }
+        }
         Ok(CreateOutcome::Replay(entry)) => {
             drop(loading);
             let wait = confirmation_wait(&graphs);
@@ -1146,6 +1236,7 @@ async fn create_here(
         Ok(epoch) => epoch,
         Err(error) => {
             tracing::error!(%error, graph_id = id.as_str(), "graph creation failed: the graph could not be claimed");
+            cluster.leading().not_created(&graph);
             return unavailable("graph creation failed");
         }
     };
@@ -1204,10 +1295,14 @@ async fn create_here(
         Ok(handle) => handle,
         Err(response) => {
             cluster.forget(id.as_str());
+            cluster.leading().not_created(&graph);
             return *response;
         }
     };
-    if let Err(error) = cluster.confirm(graph, epoch).await {
+    if replicas.is_some() {
+        cluster.leading().claimed_knowing(&graph, epoch, None);
+    }
+    if let Err(error) = cluster.confirm(graph.clone(), epoch).await {
         tracing::error!(%error, graph_id = id.as_str(), "graph creation failed: the catalog entry was not activated");
         return unavailable("graph creation failed");
     }
@@ -1220,12 +1315,45 @@ async fn create_here(
         epoch = epoch.get(),
         "graph resource changed"
     );
-    created(
-        &record,
+    if replicas.is_some() && cluster.runs_background() {
+        // Until then it answers nothing.
+        let wait = confirmation_wait(&graphs);
+        cluster.leading().is_led(&graph, wait).await;
+    }
+    created_as(&handle, &tenant, replicas.as_ref())
+}
+
+/// Withholds the new graph `id`, which has replicas, before this node claims
+/// it: it answers nothing until this node leads it.
+fn withhold_new(
+    service: &Service,
+    cluster: &crate::cluster::ClusterNode,
+    tenant: &TenantId,
+    id: &GraphId,
+) {
+    let handle = service
+        .runtime()
+        .get(tenant, id)
+        .expect("a graph being created is registered");
+    let graph = crate::cluster::cluster_graph(id);
+    cluster.leading().withhold(&graph, &handle);
+}
+
+/// The 201 of the graph `handle`, with the replicas of `set`.
+fn created_as(
+    handle: &knotrel_runtime::GraphHandle<GraphState>,
+    tenant: &TenantId,
+    set: Option<&knotrel_cluster::ReplicaSet>,
+) -> Response {
+    let (status, residence) = (handle.status(), Residence::of(handle));
+    let replication = set.map(View::of);
+    created_replicated(
+        &handle.record(),
         handle.id(),
-        &tenant,
-        handle.status(),
-        Residence::of(&handle),
+        tenant,
+        status,
+        residence,
+        replication,
     )
 }
 
@@ -1286,7 +1414,14 @@ pub(crate) async fn enter_catalog(
     let _creating = cluster.begin_creation(id.as_str());
     let creation = catalog_creation(key.as_deref(), &digest);
     let placed = cluster
-        .place(scope.clone(), graph.clone(), record, creation, bytes, None)
+        .place(
+            scope.clone(),
+            graph.clone(),
+            record,
+            creation,
+            bytes,
+            crate::cluster::placement::Site::Here(None),
+        )
         .await;
     let refusal = match placed {
         Ok(CreateOutcome::Created(_)) => None,
@@ -1331,6 +1466,11 @@ fn placement_failure(error: &knotrel_cluster::ControlPlaneError) -> Response {
         ControlPlaneError::Conflict(Conflict::TenantQuotaExceeded { .. }) => {
             creation_failure(CreateError::TenantQuota)
         }
+        ControlPlaneError::Conflict(Conflict::ReplicationUnsupported) => error_response(
+            StatusCode::CONFLICT,
+            ErrorCode::ReplicationUnsupported,
+            format!("{NEEDS_LAYOUT_2}; nothing was created"),
+        ),
         error if !error.may_have_applied() => {
             tracing::warn!(%error, "graph creation refused by the cluster catalog");
             crate::cluster::owner_unavailable()
@@ -1364,13 +1504,7 @@ async fn replayed(
     if cluster.owns_entry(entry)
         && let Some(handle) = local
     {
-        return created(
-            &handle.record(),
-            handle.id(),
-            tenant,
-            handle.status(),
-            Residence::of(&handle),
-        );
+        return created_as(&handle, tenant, entry.replica_set.as_ref());
     }
     crate::cluster::answer(cluster.locate(&entry.graph).await, scope, cluster.cutover())
         .unwrap_or_else(not_found)
@@ -1385,6 +1519,8 @@ struct PersistedCreation {
     kind: GraphKind,
     residency: Residency,
     record: GraphRecord,
+    /// The replicas it starts with: only in cluster mode, at least one.
+    replication: Option<Setting>,
 }
 
 /// The result of a blocking task; its panic, if any, resumes here.
@@ -1420,6 +1556,7 @@ fn create_persisted(
         kind,
         residency,
         record,
+        replication: _,
     } = request;
     let catalog = data_dir.catalog();
     let mut txn = catalog.transaction();
@@ -1632,14 +1769,23 @@ fn created(
     status: GraphStatus,
     residence: Residence,
 ) -> Response {
-    let mut response = resource_response(
-        StatusCode::CREATED,
-        id,
-        tenant,
-        status,
-        record.clone(),
-        residence,
-    );
+    created_replicated(record, id, tenant, status, residence, None)
+}
+
+/// [`created`], of a graph with `replication`.
+fn created_replicated(
+    record: &GraphRecord,
+    id: &GraphId,
+    tenant: &TenantId,
+    status: GraphStatus,
+    residence: Residence,
+    replication: Option<View>,
+) -> Response {
+    let resource = GraphResource {
+        replication,
+        ..GraphResource::new(id, tenant, status, record.clone(), residence)
+    };
+    let mut response = with_etag(StatusCode::CREATED, record.revision(), resource);
     response.headers_mut().insert(
         header::LOCATION,
         HeaderValue::from_str(&format!("/v1/graphs/{}", id.as_str()))
@@ -1954,13 +2100,8 @@ async fn replicate(
     precondition: &Precondition,
     patch: &serde_json::Value,
 ) -> Response {
-    use crate::replication::setting::{Refused, Setting, change};
-    let conflict = |code, message: String| error_response(StatusCode::CONFLICT, code, message);
     let Some(cluster) = service.cluster() else {
-        return conflict(
-            ErrorCode::ReplicationUnsupported,
-            "replication needs cluster mode; nothing was changed".into(),
-        );
+        return no_cluster_to_replicate("changed");
     };
     let (graph, entry) = match catalogued(cluster, tenant, id).await {
         Ok(found) => found,
@@ -1974,40 +2115,60 @@ async fn replicate(
     }
     let patch = patch.clone();
     let wanted = move |set: Option<&_>| Setting::merged(set, &patch);
-    let refused = match change(service, graph.clone(), wanted).await {
+    let refused = match crate::replication::setting::change(service, graph.clone(), wanted).await {
         Ok(entry) => return catalog_resource(service, tenant, &entry, StatusCode::OK),
         Err(refused) => refused,
     };
+    if let Some(response) = replication_refused(&refused, "changed") {
+        return response;
+    }
     match refused {
-        Refused::Invalid(message) => invalid(message),
         Refused::NotFound => not_found(),
         Refused::NotOwner => not_the_writer(cluster, tenant, &graph).await,
-        Refused::NotDurable => conflict(
-            ErrorCode::ModeConflict,
-            "only a durable graph can be replicated; nothing was changed".into(),
-        ),
-        Refused::NoMutualTls => conflict(
-            ErrorCode::ReplicationRequiresMutualTls,
-            "replication needs KNOTREL_CLUSTER_INTERNAL_TLS=mutual; nothing was changed".into(),
-        ),
-        Refused::Unsupported(reason) => conflict(
-            ErrorCode::ReplicationUnsupported,
-            format!("{reason}; nothing was changed"),
-        ),
-        Refused::NoPlace(why) => conflict(
-            ErrorCode::ReplicationNoPlacement,
-            format!("{why}; nothing was changed"),
-        ),
         Refused::Moving => crate::cluster::moving(cluster.cutover()),
-        Refused::Unavailable(reason) => {
+        refused => {
             tracing::warn!(
                 graph_id = id,
-                reason,
+                ?refused,
                 "the replication of a graph was not set"
             );
             unavailable("the replication of the graph was not set; read the graph, then retry")
         }
     }
+}
+
+/// The answer to `replication` on a server that is not in cluster mode.
+/// `done`: what was not done to the graph.
+fn no_cluster_to_replicate(done: &str) -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        ErrorCode::ReplicationUnsupported,
+        format!("replication needs cluster mode; nothing was {done}"),
+    )
+}
+
+/// The answer to a `replication` that a graph cannot have, and `None` for a
+/// refusal that says something else. `done` as in
+/// [`no_cluster_to_replicate`].
+fn replication_refused(refused: &Refused, done: &str) -> Option<Response> {
+    let (code, message) = match refused {
+        Refused::Invalid(message) => return Some(invalid(message.clone())),
+        Refused::NotDurable => (
+            ErrorCode::ModeConflict,
+            "only a durable graph can be replicated".to_owned(),
+        ),
+        Refused::NoMutualTls => (
+            ErrorCode::ReplicationRequiresMutualTls,
+            "replication needs KNOTREL_CLUSTER_INTERNAL_TLS=mutual".to_owned(),
+        ),
+        Refused::Unsupported(reason) => (ErrorCode::ReplicationUnsupported, reason.clone()),
+        Refused::NoPlace(why) => (ErrorCode::ReplicationNoPlacement, why.to_string()),
+        Refused::NotFound | Refused::NotOwner | Refused::Moving | Refused::Unavailable(_) => {
+            return None;
+        }
+    };
+    let message = format!("{message}; nothing was {done}");
+    Some(error_response(StatusCode::CONFLICT, code, message))
 }
 
 /// Applies a record update to a graph that is not catalogued.
@@ -2445,7 +2606,7 @@ pub(crate) async fn finish_cluster_creation(
     // Read again under the guard: a creation finished or deleted meanwhile
     // is left alone.
     let entry = match cluster.entry(graph.clone()).await {
-        Ok(Some(entry)) if cluster.awaits_here(&entry.value) => entry.value,
+        Ok(Some(entry)) if is_unfinished(service, &cluster, &entry.value) => entry.value,
         Ok(_) => return,
         Err(error) => {
             tracing::debug!(%error, graph_id = graph.as_str(), "a placed creation cannot be read");
@@ -2477,10 +2638,7 @@ pub(crate) async fn finish_cluster_creation(
         cluster.abandon(&graph).await;
         return;
     };
-    let epoch = match cluster
-        .claim(&tenant, &graph, knotrel_cluster::Epoch::ZERO)
-        .await
-    {
+    let epoch = match cluster.claim(&tenant, &graph, entry.epoch).await {
         Ok(epoch) => epoch,
         Err(error) => {
             tracing::warn!(%error, graph_id = graph.as_str(), "a placed creation could not be claimed");
@@ -2495,6 +2653,8 @@ pub(crate) async fn finish_cluster_creation(
     );
     let (service_now, graphs_now, tenant_now) =
         (service.clone(), Arc::clone(graphs), tenant.clone());
+    let replicated = entry.replica_set.is_some();
+    let cluster_now = cluster.clone();
     let published = joined(
         tokio::task::spawn_blocking(move || {
             let _reservation = reservation;
@@ -2511,6 +2671,9 @@ pub(crate) async fn finish_cluster_creation(
                 .runtime()
                 .register_catalogued(&catalogued, graphs_now.limits)
                 .map_err(|error| error.to_string())?;
+            if replicated {
+                withhold_new(&service_now, &cluster_now, &tenant_now, loading.id());
+            }
             let catalog = data_dir.catalog();
             let mut txn = catalog.transaction();
             if !txn.has_room() {
@@ -2543,8 +2706,12 @@ pub(crate) async fn finish_cluster_creation(
             "this node cannot create a placed graph"
         );
         cluster.forget(graph.as_str());
+        cluster.leading().not_created(&graph);
         cluster.abandon(&graph).await;
         return;
+    }
+    if replicated {
+        cluster.leading().claimed_knowing(&graph, epoch, None);
     }
     match cluster.confirm(graph.clone(), epoch).await {
         Ok(()) => tracing::info!(
@@ -2558,6 +2725,29 @@ pub(crate) async fn finish_cluster_creation(
             tracing::error!(%error, graph_id = graph.as_str(), "a placed creation was not confirmed");
         }
     }
+}
+
+/// Whether `entry` is a creation on this node that is still to be finished:
+/// nobody claimed it, or the first claim ended, with the process that made it,
+/// before there was a copy. Such a graph was never confirmed to anyone.
+pub(crate) fn is_unfinished(
+    service: &Service,
+    cluster: &crate::cluster::ClusterNode,
+    entry: &knotrel_cluster::CatalogEntry,
+) -> bool {
+    if cluster.awaits_here(entry) {
+        return true;
+    }
+    let first_claim = entry.state == knotrel_cluster::GraphState::Loading
+        && entry.epoch == knotrel_cluster::Epoch::new(1)
+        && cluster.owns_entry(entry);
+    let tenant = crate::cluster::runtime_tenant(&entry.tenant);
+    first_claim
+        && placed_graph(&entry.record).is_some()
+        && GraphId::parse(entry.graph.as_str()).is_ok_and(|id| {
+            !cluster.data_dir().catalog().contains(&id)
+                && service.runtime().get(&tenant, &id).is_err()
+        })
 }
 
 /// The engine, kind, residency and record of a placed creation, from its
