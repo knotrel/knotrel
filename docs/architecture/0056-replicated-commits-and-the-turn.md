@@ -299,6 +299,30 @@ step 4:
   a graph is not in the catalog when the node starts, it keeps the copy and
   logs a warning: after a lost catalog it may be the last one.
 
+Added on 2026-12-30 with the changes of the in-sync set, the last part of
+step 4:
+
+- **When a member lags.** A member has caught up when a fetch confirms
+  everything the leader had synced at that fetch or at the one before. Under
+  constant writes it never has the newest record when it asks. A member that
+  has not caught up for 5 s is removed. Time in which the leader had no valid
+  lease does not count, because it refused the fetches itself.
+- **When a replica joins.** It must have caught up within the same 5 s, not
+  only have confirmed the commit position. Otherwise a node that is down would
+  be added again whenever the log does not grow.
+- **From the claim to the first answer.** A graph with replicas is withheld
+  before its owner claims it, and answers 503 `replication_unavailable` until
+  its commits go through the replicas and its whole log is committed. After a
+  restart the leader knows only that its newest checkpoint is committed. After
+  a lost and renewed lease it still knows its commit position.
+- **The answer at the deadline.** A waiting write is answered
+  `commit_unconfirmed` at nine tenths of the request timeout, because the
+  timeout itself cannot say why. Feeder batches still get the general answer of
+  the timeout, and their feeder reads the stored position in both cases.
+- **A shutdown** ends the wait of a commit only when the in-sync set has been
+  too small for 5 s. Until then a replica may still confirm it.
+- **Capability gate.** Nodes now state version 1 of the protocol.
+
 ## Alternatives considered
 
 - **Keep the write lock until the replicas confirm,** as accepted. Every query

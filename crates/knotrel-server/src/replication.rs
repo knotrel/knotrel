@@ -16,19 +16,22 @@
 //!   in-sync set, and only with a complete copy (ADR 0042 decision 1).
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "called from step 4 of ADR 0056 on")
+    expect(dead_code, reason = "called from step 5 of ADR 0056 on")
 )]
 
 pub(crate) mod commit;
 pub(crate) mod follow;
 pub(crate) mod follower;
 mod leader;
+pub(crate) mod members;
 mod replica;
 pub(crate) mod serve;
 pub(crate) mod wire;
 
 #[cfg(test)]
 mod checker;
+#[cfg(test)]
+mod members_tests;
 #[cfg(test)]
 mod network_tests;
 #[cfg(test)]

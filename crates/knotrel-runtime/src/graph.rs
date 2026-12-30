@@ -415,6 +415,11 @@ impl<S> GraphCell<S> {
     /// The fence check at admission and under the lock (`fence.rs`): the
     /// accepted lease, `None` for an unfenced graph, or the refusal.
     pub(crate) fn fence_check(&self) -> Result<Ticket, Refusal> {
+        self.fence_check_except(0)
+    }
+
+    /// [`Self::fence_check`], whatever the reasons `ignored` say.
+    fn fence_check_except(&self, ignored: u8) -> Result<Ticket, Refusal> {
         if self.quarantined.load(Ordering::Acquire) {
             return Err(Refusal::Quarantined);
         }
@@ -422,7 +427,7 @@ impl<S> GraphCell<S> {
             None => None,
             Some(fencing) => Some(fencing.check(&self.id)?),
         };
-        if self.withheld.load(Ordering::Acquire) != 0 {
+        if self.withheld.load(Ordering::Acquire) & !ignored != 0 {
             return Err(Refusal::Unreplicated);
         }
         Ok(ticket)
@@ -678,14 +683,25 @@ impl<S> GraphCell<S> {
         self.run_write_reserving(observer, |_| Ok(None), work)
     }
 
+    fn run_write_reserving<R, E>(
+        &self,
+        observer: &impl LockObserver,
+        reserve: impl FnOnce(&S) -> Result<Option<Reservation>, E>,
+        work: impl FnOnce(&mut S) -> R,
+    ) -> Outcome<R, E> {
+        self.run_write_except(0, observer, reserve, work)
+    }
+
     /// Shared body of every write job, with a reservation taken under the
     /// lock before the work ([ADR 0020 decision 5](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0020-memory-budgets-and-whole-graph-residency.md)).
     /// The fence is checked first, under the lock (ADR 0026 decision 4);
     /// then `reserve` runs on the unchanged state; if either refuses, `work`
     /// does not run. After `work` the graph's settled bytes are set from the
     /// state, then the reservation is given back (also if `work` unwinds).
-    fn run_write_reserving<R, E>(
+    /// `ignored` are the reasons to withhold the graph that do not count.
+    fn run_write_except<R, E>(
         &self,
+        ignored: u8,
         observer: &impl LockObserver,
         reserve: impl FnOnce(&S) -> Result<Option<Reservation>, E>,
         work: impl FnOnce(&mut S) -> R,
@@ -707,7 +723,7 @@ impl<S> GraphCell<S> {
         let Some(state) = slot.state.as_mut() else {
             return Outcome::Unavailable;
         };
-        let ticket = match self.fence_check() {
+        let ticket = match self.fence_check_except(ignored) {
             Ok(ticket) => ticket,
             Err(refusal) => return Outcome::Refused(refusal),
         };
@@ -1002,6 +1018,51 @@ impl<S> GraphHandle<S> {
     /// the graph lock already are not affected.
     pub fn withhold(&self, withheld: bool) {
         self.cell().set_withheld(WITHHELD, withheld);
+    }
+
+    /// Runs `work` under the exclusive lock also while the graph is
+    /// [withheld](Self::withhold), to prepare what its first jobs need. An
+    /// unloaded `bounded` graph is loaded first, by `deadline`. Otherwise as
+    /// [`Self::write_now`]; blocking.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphUnavailable`] as for [`Self::write_now`], or if the graph
+    /// cannot be loaded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::{Duration, Instant};
+    /// use knotrel_runtime::{AdmissionLimits, Lane, Runtime, RuntimeConfig, TenantId};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let runtime: Runtime<u64> = Runtime::new(RuntimeConfig::default());
+    /// let limits = AdmissionLimits::new(8, 0, 0)?;
+    /// let graph = runtime.create(&TenantId::new("acme")?, limits, 0)?;
+    /// graph.withhold(true);
+    /// assert!(graph.write_now(|state| *state += 1).is_err());
+    /// let deadline = Instant::now() + Duration::from_secs(1);
+    /// graph.write_withheld(deadline, |state| *state += 1)?;
+    /// graph.withhold(false);
+    /// assert_eq!(graph.read_now(|state| *state)?, 1);
+    /// assert!(graph.admit(Lane::Shared).is_ok());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn write_withheld<R>(
+        &self,
+        deadline: std::time::Instant,
+        work: impl FnOnce(&mut S) -> R,
+    ) -> Result<R, GraphUnavailable> {
+        let cell = self.cell();
+        cell.ensure_resident(deadline)
+            .map_err(|_| GraphUnavailable)?;
+        plain(
+            cell.run_write_except(WITHHELD, &(), |_| Ok(None), work),
+            GraphUnavailable,
+            |never: std::convert::Infallible| match never {},
+        )
     }
 
     /// Whether ownership fencing applies to the graph: fencing is enabled

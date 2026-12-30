@@ -582,6 +582,21 @@ impl Process {
         self.node.as_ref().expect("the process is running")
     }
 
+    /// Runs `task` in the running process: a crash ends it, and the tasks it
+    /// started.
+    pub(crate) fn spawn<T: Send + 'static>(
+        &self,
+        task: impl Future<Output = T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let runtime = self.runtime.as_ref().expect("the process is running");
+        runtime.spawn(task)
+    }
+
+    /// The node, unless it crashed.
+    pub(crate) fn running(&self) -> Option<&Node> {
+        self.node.as_ref()
+    }
+
     /// Builds and joins the node in a new runtime.
     async fn boot(&mut self) {
         let runtime = tokio::runtime::Builder::new_multi_thread()

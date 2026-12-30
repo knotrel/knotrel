@@ -12,9 +12,8 @@
 use knotrel_cluster::{ClusterNodeId, NodeRegistration, Versioned};
 use serde::{Deserialize, Serialize};
 
-/// The version of the replication protocol this release speaks: `None`
-/// until it serves the fetch route (step 4 of ADR 0056).
-const PROTOCOL: Option<u32> = None;
+/// The version of the replication protocol this release speaks.
+const PROTOCOL: Option<u32> = Some(1);
 
 /// What a node states about replication, in its
 /// [advertisement](super::placement).
@@ -138,7 +137,7 @@ mod tests {
     }
 
     /// Placement reads the capacity whether or not the node states its
-    /// support, and until this release speaks a version it states none.
+    /// support.
     #[test]
     fn the_statement_does_not_change_the_capacity() {
         let capacity = Capacity::new(3, 10, None);
@@ -148,7 +147,7 @@ mod tests {
         };
         let text = advertisement(capacity, Some(support));
         assert_eq!(Capacity::decode(&text), Some(capacity));
-        assert_eq!(Support::of(crate::EtcdAuthMode::Password), None);
+        assert_eq!(Support::of(crate::EtcdAuthMode::Password), Some(support));
         assert_eq!(advertisement(capacity, None), capacity.encode());
         assert!(!capacity.encode().contains("replication"));
     }

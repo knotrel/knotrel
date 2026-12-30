@@ -1,0 +1,280 @@
+//! The in-sync set as the leader keeps it: when a replica joins or leaves, and
+//! what a graph answers meanwhile and after a restart of its leader. Nodes
+//! with their background tasks, over internal mutual TLS, on the in-memory
+//! control plane.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use knotrel_cluster::{ClusterNodeId, ControlPlane as _, GraphId, MemoryControlPlane, Revision};
+use knotrel_storage::wal::CommitPosition;
+use serde_json::{Value, json};
+
+use super::commit::Commits;
+use super::leader::{FetchDecision, InSyncSet};
+use super::members::{Start, lead};
+use super::network_tests::{change, n, names};
+use super::{CopyId, leader};
+use crate::migration::test_support::*;
+
+const LAG: Duration = Duration::from_millis(1500);
+
+// ----- When a change is asked for -------------------------------------------
+
+/// A short lag.
+const SHORT: Duration = Duration::from_millis(60);
+
+fn fetch(commits: &Commits, node: &str, end: u64) {
+    let epochs = knotrel_storage::wal::EpochHistory::new(CommitPosition::new(0), 3);
+    let fetch = leader::Fetch {
+        node: n(node),
+        epoch: commits.epoch(),
+        copy: CopyId(1),
+        end: CommitPosition::new(end),
+        epochs: epochs.clone(),
+    };
+    assert_eq!(commits.fetch(&epochs, &fetch), FetchDecision::Records);
+}
+
+/// The change asked for: the node, and whether it joins.
+fn next(commits: &Commits) -> Option<(String, bool)> {
+    let change = commits.next_change(&names(&["n2", "n3"]), SHORT)?;
+    Some((change.node.as_str().to_owned(), change.joins))
+}
+
+fn settle(commits: &Commits, revision: u64, members: &[&str]) {
+    commits.observe(InSyncSet {
+        revision: Revision::new(revision),
+        members: names(members),
+    });
+}
+
+#[test]
+fn a_replica_joins_when_it_has_everything_and_leaves_when_it_lags() {
+    let commits = Commits::for_test(&["n1"], 4, 4);
+    assert_eq!(next(&commits), None, "no replica has been heard");
+    fetch(&commits, "n2", 3);
+    assert_eq!(next(&commits), None, "n2 is behind");
+    fetch(&commits, "n2", 4);
+    let joins = Some(("n2".to_owned(), true));
+    assert_eq!(next(&commits), joins);
+    // Without an answer the same change is sent again.
+    assert_eq!(next(&commits), joins);
+    settle(&commits, 2, &["n1", "n2"]);
+    assert_eq!(next(&commits), None);
+
+    std::thread::sleep(SHORT * 2);
+    // Time in which this node refused fetches does not count.
+    commits.restart_lag();
+    assert_eq!(next(&commits), None);
+    std::thread::sleep(SHORT * 2);
+    assert_eq!(next(&commits), Some(("n2".to_owned(), false)));
+    settle(&commits, 3, &["n1"]);
+    // It has the whole log, which does not grow, but it is not heard.
+    assert_eq!(next(&commits), None);
+    fetch(&commits, "n2", 4);
+    assert_eq!(next(&commits), joins);
+    commits.end();
+    assert_eq!(next(&commits), None);
+}
+
+/// Under constant writes a replica never has the newest record when it asks.
+#[test]
+fn a_member_that_keeps_up_with_constant_writes_stays() {
+    let commits = Commits::for_test(&["n1", "n2"], 4, 4);
+    fetch(&commits, "n2", 4);
+    for end in 5..15 {
+        std::thread::sleep(SHORT / 4);
+        commits.synced_for_test(end);
+        fetch(&commits, "n2", end - 1);
+        assert_eq!(next(&commits), None, "at {end}");
+    }
+    // One that stays at the same position does not keep up.
+    for end in 15..25 {
+        std::thread::sleep(SHORT / 4);
+        commits.synced_for_test(end);
+        fetch(&commits, "n2", 14);
+    }
+    assert_eq!(next(&commits), Some(("n2".to_owned(), false)));
+}
+
+#[test]
+fn a_member_that_lost_its_copy_leaves_at_once() {
+    let commits = Commits::for_test(&["n1", "n2", "n3"], 4, 4);
+    fetch(&commits, "n2", 4);
+    fetch(&commits, "n3", 4);
+    assert!(commits.start_copy(&n("n3"), CopyId(2)).is_err());
+    assert_eq!(next(&commits), Some(("n3".to_owned(), false)));
+    settle(&commits, 2, &["n1", "n2"]);
+    assert!(commits.start_copy(&n("n3"), CopyId(2)).is_ok());
+    assert_eq!(next(&commits), None);
+}
+
+// ----- Nodes ----------------------------------------------------------------
+
+fn build(name: &'static str) -> Build {
+    Build {
+        listening: true,
+        background: true,
+        mutual: Some(Mutual::node(name)),
+        server: Some(Box::new(|config| {
+            config.with_request_timeout(Duration::from_secs(3)).unwrap()
+        })),
+        ..Build::default()
+    }
+}
+
+struct Nodes {
+    plane: MemoryControlPlane,
+    n1: Process,
+    n2: Process,
+    id: String,
+}
+
+impl Nodes {
+    /// `n1` leads a durable graph with two writes, replicated on `n2`.
+    async fn new() -> Self {
+        let plane = MemoryControlPlane::with_layout2();
+        let n1 = Process::start(&plane, "n1", || build("n1")).await;
+        let n2 = Process::start(&plane, "n2", || build("n2")).await;
+        let id = create(n1.node(), json!({"mode": "durable"})).await;
+        link(n1.node(), &id, 0).await;
+        link(n1.node(), &id, 10).await;
+        let nodes = Self { plane, n1, n2, id };
+        let graph = nodes.graph();
+        let entry = change(nodes.n1.node(), &graph, Some(&["n2"]), &["n1"]).await;
+        let service = nodes.n1.node().service.clone();
+        let led = async move {
+            let cluster = service.cluster().unwrap();
+            lead(&service, cluster, &entry, Start::Enabled, LAG).await
+        };
+        // In the process, so that its tasks end with a crash.
+        nodes.n1.spawn(led).await.unwrap().unwrap();
+        nodes
+    }
+
+    fn graph(&self) -> GraphId {
+        GraphId::new(&*self.id).unwrap()
+    }
+
+    async fn members(&self) -> BTreeSet<ClusterNodeId> {
+        let entry = self.plane.connect().graph(self.graph()).await;
+        let set = entry.unwrap().unwrap().value.replica_set;
+        set.unwrap().in_sync
+    }
+
+    async fn members_are(&self, members: &[&str]) {
+        eventually(async || self.members().await == names(members)).await;
+    }
+
+    /// The status and code of a write on `n1`.
+    async fn write(&self, source: u64) -> (StatusCode, Value) {
+        let path = format!("/v1/graphs/{}/operations", self.id);
+        let target = (source + 1).to_string();
+        let body = json!({"op": "link", "source": source.to_string(), "target": target});
+        let (status, body) = post_json(&self.n1.node().app, &path, body).await;
+        (status, body["code"].clone())
+    }
+
+    /// Whether `source` is connected with the next vertex, as `n1` answers.
+    async fn read(&self, source: u64) -> (StatusCode, Value) {
+        let path = format!("/v1/graphs/{}/operations", self.id);
+        let target = (source + 1).to_string();
+        let body = json!({"op": "connected", "source": source.to_string(), "target": target});
+        let (status, body) = post_json(&self.n1.node().app, &path, body).await;
+        if status == StatusCode::OK {
+            (status, body["connected"].clone())
+        } else {
+            (status, body["code"].clone())
+        }
+    }
+}
+
+impl Drop for Nodes {
+    /// A failed test must not leave a write that waits for ever.
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(node) = self.n1.running()
+        {
+            node.cluster().leading().remove(&self.graph());
+        }
+    }
+}
+
+/// The set follows the replica; without it nothing commits, and reads go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_set_follows_a_replica_that_stops_and_returns() {
+    let ok = (StatusCode::OK, json!(true));
+    let refused = |code: &str| (StatusCode::SERVICE_UNAVAILABLE, json!(code));
+    let mut nodes = Nodes::new().await;
+    nodes.members_are(&["n1", "n2"]).await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+
+    nodes.n2.crash().await;
+    // Written here and not there: its caller cannot know.
+    assert_eq!(nodes.write(30).await, refused("commit_unconfirmed"));
+    nodes.members_are(&["n1"]).await;
+    eventually(async || nodes.write(40).await == refused("replication_unavailable")).await;
+    assert_eq!(nodes.read(20).await, ok);
+    let unknown = (StatusCode::NOT_FOUND, json!("unknown_node"));
+    assert_eq!(nodes.read(30).await, unknown);
+
+    nodes.n2.restart().await;
+    nodes.members_are(&["n1", "n2"]).await;
+    // The write that waited is committed now.
+    eventually(async || nodes.read(30).await == ok).await;
+    link(nodes.n1.node(), &nodes.id, 50).await;
+}
+
+/// A restarted leader does not know which of its last writes were committed:
+/// it answers nothing until its replica has them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_leader_serves_once_its_log_is_committed() {
+    let ok = (StatusCode::OK, json!(true));
+    let mut nodes = Nodes::new().await;
+    nodes.members_are(&["n1", "n2"]).await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    nodes.n2.crash().await;
+    nodes.n1.crash().await;
+
+    nodes.n1.restart().await;
+    let unavailable = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!("replication_unavailable"),
+    );
+    eventually(async || nodes.read(20).await == unavailable).await;
+    let leading = nodes.n1.node().cluster().leading().clone();
+    eventually(async || leading.get(&nodes.graph()).is_some()).await;
+    assert!(leading.get(&nodes.graph()).unwrap().commits().in_doubt());
+    assert_eq!(nodes.read(20).await, unavailable);
+    drop(leading);
+
+    nodes.n2.restart().await;
+    eventually(async || nodes.read(20).await == ok).await;
+    link(nodes.n1.node(), &nodes.id, 30).await;
+    assert_eq!(nodes.read(30).await, ok);
+}
+
+/// A write that waits for a replica does not keep a deleted graph.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replicated_graph_can_be_deleted() {
+    let mut nodes = Nodes::new().await;
+    nodes.members_are(&["n1", "n2"]).await;
+    nodes.n2.crash().await;
+    let (status, code) = nodes.write(20).await;
+    assert_eq!(
+        (status, code),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("commit_unconfirmed"))
+    );
+    let path = format!("/v1/graphs/{}", nodes.id);
+    let reply = send(nodes.n1.node(), "DELETE", &path, None, None).await;
+    assert!(reply.status.is_success(), "{:?}", reply.body);
+    let gone = async || {
+        let entry = nodes.plane.connect().graph(nodes.graph()).await;
+        entry.unwrap().is_none()
+    };
+    eventually(gone).await;
+    let leading = nodes.n1.node().cluster().leading();
+    assert!(leading.get(&nodes.graph()).is_none());
+}
