@@ -112,6 +112,7 @@ pub(crate) mod owners;
 pub(crate) mod placement;
 pub(crate) mod readiness;
 pub(crate) mod rebuild;
+mod replicas;
 pub(crate) mod reservations;
 pub(crate) mod telemetry;
 
@@ -1408,7 +1409,7 @@ impl ClusterNode {
         }
         let sent = self.inner.link.clock.now();
         let grant = plane.grant_lease(self.inner.link.timing.ttl).await?;
-        let registration = self.registration(grant.lease, self.capacity().encode());
+        let registration = self.registration(grant.lease, self.advertisement());
         let revision = match plane.register_node(registration).await {
             Ok(registered) => {
                 let revision = registered.revision;

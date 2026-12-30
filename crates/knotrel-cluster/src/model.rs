@@ -1,5 +1,7 @@
 //! The values the control plane stores.
 
+use std::collections::BTreeSet;
+
 use crate::error::ControlPlaneError;
 use crate::ids::{
     ClusterNodeId, CreationKey, Epoch, GraphId, LeaseId, RequestDigest, Revision, TenantId,
@@ -79,6 +81,115 @@ pub struct CatalogEntry {
     /// Creation time, in milliseconds since the Unix epoch, by the wall clock
     /// of the node that created the entry.
     pub created_at_ms: u64,
+    /// The copies of a replicated graph, or `None` for a graph without
+    /// replication. Always `None` on layout 1
+    /// ([ADR 0056](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0056-replicated-commits-and-the-turn.md)
+    /// decision 8).
+    pub replica_set: Option<ReplicaSet>,
+}
+
+/// Most replicas a graph may have besides its leader
+/// ([ADR 0041](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0041-replica-lifecycle-and-placement.md)
+/// decision 1).
+pub const MAX_REPLICAS: usize = 2;
+
+/// When a write of a replicated graph is acknowledged
+/// ([ADR 0039](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0039-replication-acknowledgement-levels.md)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaAck {
+    /// Once every member of the in-sync set has synced it, and the set has
+    /// at least `min_in_sync` members, the leader included.
+    InSync {
+        /// From 1 to [`MAX_REPLICAS`] plus one.
+        min_in_sync: u8,
+    },
+    /// Once the leader alone has synced it.
+    Leader,
+}
+
+/// The copies of a replicated graph, part of its owner's record
+/// ([ADR 0038](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0038-per-graph-replication-protocol.md)
+/// decision 4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicaSet {
+    /// The nodes that hold or are building a copy, without the leader.
+    pub replicas: BTreeSet<ClusterNodeId>,
+    /// The nodes that have every committed record: the leader, and some of
+    /// `replicas`.
+    pub in_sync: BTreeSet<ClusterNodeId>,
+    /// The acknowledgement level.
+    pub ack: ReplicaAck,
+    /// The leader's epoch when the set was last written.
+    pub epoch: Epoch,
+}
+
+impl ReplicaSet {
+    /// Checks that the set is one `leader` may write.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Invalid`] naming the first rule broken.
+    pub fn validate(&self, leader: &ClusterNodeId) -> Result<(), ControlPlaneError> {
+        if self.replicas.len() > MAX_REPLICAS {
+            return Err(invalid("a graph has at most two replicas"));
+        }
+        if self.replicas.contains(leader) {
+            return Err(invalid("the leader is not one of its replicas"));
+        }
+        if !self.in_sync.contains(leader) {
+            return Err(invalid("the leader is always in sync"));
+        }
+        if self
+            .in_sync
+            .iter()
+            .any(|node| node != leader && !self.replicas.contains(node))
+        {
+            return Err(invalid("a node in sync is the leader or a replica"));
+        }
+        if let ReplicaAck::InSync { min_in_sync } = self.ack
+            && !(1..=MAX_REPLICAS + 1).contains(&usize::from(min_in_sync))
+        {
+            return Err(invalid("min_in_sync must be from 1 to 3"));
+        }
+        Ok(())
+    }
+
+    /// Whether promoting `node` keeps every acknowledged write: the graph
+    /// acknowledges at level `in_sync` and `node` is in the in-sync set.
+    #[must_use]
+    pub fn has_every_acknowledged_write(&self, node: &ClusterNodeId) -> bool {
+        matches!(self.ack, ReplicaAck::InSync { .. }) && self.in_sync.contains(node)
+    }
+}
+
+/// A change of a graph's replica set by its leader
+/// ([`ControlPlane::set_replicas`](crate::ControlPlane::set_replicas)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicaSetChange {
+    /// The graph.
+    pub graph: GraphId,
+    /// The leader, which holds the graph's claim.
+    pub leader: ClusterNodeId,
+    /// The epoch of that claim.
+    pub epoch: Epoch,
+    /// The revision of the catalog entry the leader last read.
+    pub expected: Revision,
+    /// The new set, with `epoch` as its epoch; `None` turns replication
+    /// off.
+    pub set: Option<ReplicaSet>,
+}
+
+/// A promotion of a replica to leader
+/// ([`ControlPlane::promote`](crate::ControlPlane::promote)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromotionRequest {
+    /// The replica that takes the graph, with its lease and the catalog
+    /// epoch it takes over from.
+    pub claim: ClaimRequest,
+    /// Whether the operator accepts that acknowledged writes may be lost
+    /// ([ADR 0042](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0042-promotion-and-fencing.md)
+    /// decision 8).
+    pub accept_data_loss: bool,
 }
 
 /// The registration of a cluster node, bound to the node's lease.

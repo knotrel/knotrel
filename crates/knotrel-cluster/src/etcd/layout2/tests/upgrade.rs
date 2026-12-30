@@ -9,7 +9,7 @@
 
 mod rebuild;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering::SeqCst;
 
 use super::*;
@@ -618,7 +618,38 @@ async fn upgrade_then_layout2_then_rollback_then_upgrade_again() {
     assert_eq!(upgraded.graphs, graphs.len());
     let n1 = start(layout2_client(&env, "n1", &keys[0].0), "n1").await;
     assert_eq!(catalog(&*n1.cp, &graphs).await, current);
+
+    // Layout 1 holds no replica set: a replicated graph stops a rollback
+    // until its replication is off.
+    set_replicated(&n1, &gid("g6"), true).await;
     n1.stop().await;
+    invalid(tool.rollback().await, "replicated graphs");
+    let n1 = start(layout2_client(&env, "n1", &keys[0].0), "n1").await;
+    set_replicated(&n1, &gid("g6"), false).await;
+    n1.stop().await;
+    tool.rollback().await.expect("rolls back");
+}
+
+/// `node` claims g and turns its replication on, with no replica yet, or
+/// off.
+async fn set_replicated(node: &Running<EtcdLayout2>, g: &GraphId, on: bool) {
+    let epoch = node.claim(g).await;
+    let entry = node.cp.graph(g.clone()).await.unwrap().expect("entry");
+    node.cp
+        .set_replicas(crate::ReplicaSetChange {
+            graph: g.clone(),
+            leader: node.id.clone(),
+            epoch,
+            expected: entry.revision,
+            set: on.then(|| crate::ReplicaSet {
+                replicas: BTreeSet::new(),
+                in_sync: BTreeSet::from([node.id.clone()]),
+                ack: crate::ReplicaAck::Leader,
+                epoch,
+            }),
+        })
+        .await
+        .expect("written");
 }
 
 #[tokio::test]
@@ -1275,6 +1306,7 @@ async fn upgrade_duration_by_graph_count() {
                 epoch: Epoch::new(1 + (i % 5) as u64),
                 state: GraphState::Active,
                 created_at_ms: 0,
+                replica_set: None,
             };
             puts.push((
                 layout.key(&crate::etcd::codec::Key::Entry(g.clone())),

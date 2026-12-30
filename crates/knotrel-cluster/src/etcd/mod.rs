@@ -28,7 +28,8 @@ use crate::ids::{
 use crate::model::{
     CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, Drain, GraphPage,
     LeaseGrant, MigrationRecord, MoveRequest, NewGraph, NewMigration, NewMoveRequest,
-    NodeRegistration, Reservation, TransferRequest, Versioned, WatchScope,
+    NodeRegistration, PromotionRequest, ReplicaSetChange, Reservation, TransferRequest, Versioned,
+    WatchScope,
 };
 use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, Plan, TenantState, View, Write};
@@ -1333,6 +1334,24 @@ impl ControlPlane for EtcdControlPlane {
             })
             .await
         })
+    }
+
+    fn set_replicas(
+        &self,
+        _change: ReplicaSetChange,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
+        Box::pin(std::future::ready(Err(ControlPlaneError::Conflict(
+            Conflict::ReplicationUnsupported,
+        ))))
+    }
+
+    fn promote(
+        &self,
+        _request: PromotionRequest,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>> {
+        Box::pin(std::future::ready(Err(ControlPlaneError::Conflict(
+            Conflict::ReplicationUnsupported,
+        ))))
     }
 
     fn release(

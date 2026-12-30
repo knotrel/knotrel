@@ -371,6 +371,7 @@ pub(crate) fn decode_entry(key: &str, value: &[u8]) -> Result<CatalogEntry, Cont
             other => return Err(corrupt(key, format!("unknown graph state {other:?}"))),
         },
         created_at_ms: doc.created_at_ms,
+        replica_set: None,
     })
 }
 
@@ -842,6 +843,7 @@ mod tests {
             epoch: Epoch::new(u64::MAX),
             state: GraphState::Deleting,
             created_at_ms: 7,
+            replica_set: None,
         };
         assert_eq!(decode_entry("k", &encode_entry(&entry)).unwrap(), entry);
         for state in [GraphState::Loading, GraphState::Active] {

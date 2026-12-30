@@ -2,6 +2,7 @@
 //! the races the ADRs name: commit against abort, a claim while an old claim
 //! lives, a re-claim incrementing the epoch.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -12,7 +13,7 @@ use crate::model::Drain;
 use crate::{
     CREATION_WINDOW_MS, CreationKey, CreationRequest, GraphState, MAX_CREATION_ENTRIES_PER_TENANT,
     MAX_MOVE_REASON_BYTES, MAX_RECORD_BYTES, MAX_RESERVATIONS_PER_NODE, MigrationState,
-    MoveRequestState, RequestDigest, ReservationRequest, Room,
+    MoveRequestState, ReplicaAck, ReplicaSet, RequestDigest, ReservationRequest, Room,
 };
 
 /// Completes an in-memory operation, which is ready at once.
@@ -2092,6 +2093,106 @@ fn simulated_authentication_refuses_what_etcd_would() {
         ready(node.probe_auth()),
         Err(ControlPlaneError::Unavailable(_))
     ));
+}
+
+fn replicated_by(leader: &Node, g: &GraphId, replica: &Node, in_sync: bool) -> ReplicaSetChange {
+    let entry = entry(&leader.cp, g);
+    let mut members = BTreeSet::from([leader.id.clone()]);
+    if in_sync {
+        members.insert(replica.id.clone());
+    }
+    ReplicaSetChange {
+        graph: g.clone(),
+        leader: leader.id.clone(),
+        epoch: entry.value.epoch,
+        expected: entry.revision,
+        set: Some(ReplicaSet {
+            replicas: BTreeSet::from([replica.id.clone()]),
+            in_sync: members,
+            ack: ReplicaAck::InSync { min_in_sync: 2 },
+            epoch: entry.value.epoch,
+        }),
+    }
+}
+
+fn promotion(node: &Node, g: &GraphId, epoch: u64) -> PromotionRequest {
+    PromotionRequest {
+        claim: ClaimRequest {
+            graph: g.clone(),
+            node: node.id.clone(),
+            lease: node.lease,
+            expected_epoch: Epoch::new(epoch),
+        },
+        accept_data_loss: false,
+    }
+}
+
+/// ADR 0056 decision 8.
+#[test]
+fn layout_1_holds_no_replica_set() {
+    let plane = MemoryControlPlane::with_layout(ManualClock::new(), false);
+    let (a, b) = (Node::join(&plane, "a"), Node::join(&plane, "b"));
+    let g = active_graph(&a, "g1");
+    assert_eq!(
+        conflict_of(ready(a.cp.set_replicas(replicated_by(&a, &g, &b, false)))),
+        Conflict::ReplicationUnsupported
+    );
+    assert_eq!(
+        conflict_of(ready(b.cp.promote(promotion(&b, &g, 1)))),
+        Conflict::ReplicationUnsupported
+    );
+    assert_eq!(entry(&a.cp, &g).value.replica_set, None);
+}
+
+/// The leader is lost with its lease; the replica in sync takes the graph,
+/// and the old leader, back with a new lease, is one of the replicas.
+#[test]
+fn a_replica_in_sync_is_promoted_once_the_leaders_claim_is_gone() {
+    let clock = ManualClock::new();
+    let plane = MemoryControlPlane::per_node(clock.clone());
+    let mut a = Node::join(&plane, "a");
+    let mut b = Node::join(&plane, "b");
+    let g = active_graph(&a, "g1");
+    for in_sync in [false, true] {
+        let change = replicated_by(&a, &g, &b, in_sync);
+        let set = change.set.clone();
+        let written = ready(a.cp.set_replicas(change)).unwrap();
+        assert_eq!(written.value.replica_set, set);
+        assert_eq!(entry(&b.cp, &g), written);
+    }
+    assert!(matches!(
+        conflict_of(ready(b.cp.promote(promotion(&b, &g, 1)))),
+        Conflict::ClaimHeld { .. }
+    ));
+    clock.advance(Duration::from_secs(TTL + 1));
+    b.rejoin();
+    let claim = ready(b.cp.promote(promotion(&b, &g, 1))).unwrap();
+    assert_eq!(
+        (claim.value.owner, claim.value.epoch),
+        (b.id.clone(), Epoch::new(2))
+    );
+    let promoted = entry(&b.cp, &g).value;
+    assert_eq!(promoted.owner, b.id);
+    let set = promoted.replica_set.expect("replicated");
+    assert_eq!(set.replicas, BTreeSet::from([a.id.clone()]));
+    assert_eq!(set.in_sync, BTreeSet::from([b.id.clone()]));
+
+    a.rejoin();
+    assert_eq!(
+        conflict_of(a.claim(&g, 1)),
+        Conflict::NotOwner {
+            owner: b.id.clone()
+        }
+    );
+    // Turning replication off keeps the graph on its leader.
+    let off = ReplicaSetChange {
+        set: None,
+        ..replicated_by(&b, &g, &a, false)
+    };
+    assert_eq!(
+        ready(b.cp.set_replicas(off)).unwrap().value.replica_set,
+        None
+    );
 }
 
 /// Layout 2 (ADR 0037, ADR 0045, ADR 0047): the same transitions write

@@ -95,6 +95,7 @@ fn entry(inventory: &NodeInventory, id: &str, epoch: u64) -> CatalogEntry {
         epoch: Epoch::new(epoch),
         state: knotrel_cluster::GraphState::Active,
         created_at_ms: copy.created_at_ms,
+        replica_set: None,
     }
 }
 

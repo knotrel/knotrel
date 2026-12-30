@@ -40,6 +40,7 @@ fn every_conflict_a_move_reacts_to_crosses_the_wire_unchanged() {
         },
         Conflict::MoveRequestNotFound,
         Conflict::NodeDraining,
+        Conflict::GraphReplicated,
         Conflict::EpochExhausted,
         Conflict::RevisionMismatch { current: None },
         Conflict::TransferRefused,

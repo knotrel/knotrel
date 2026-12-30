@@ -459,6 +459,7 @@ fn adopted_copies_are_checked_against_the_catalog() {
         state: GraphState::Active,
         record: "{}".into(),
         created_at_ms: 0,
+        replica_set: None,
     };
     assert_eq!(check(&this, &stamp("n1", 4), &entry), Ok(()));
     // A claim the catalog never recorded.

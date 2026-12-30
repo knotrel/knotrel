@@ -52,8 +52,9 @@ use knotrel_cluster::{
     ControlPlaneError, ControlPlaneResult, CreateOutcome, CreatedRegistration, CutoverPosition,
     Drain, Epoch, EtcdAuth, EtcdClusterId, EtcdConfig, EtcdControlPlane, EtcdLayout2, EtcdObserver,
     GraphId, GraphPage, LeaseGrant, LeaseId, LeaseTtl, MigrationRecord, MoveRequest, NewGraph,
-    NewMigration, NewMoveRequest, NodeRegistration, NodeSigningKey, Reservation, Revision,
-    SigningKeyState, TenantId, TransferRequest, Versioned, WatchScope, Watcher,
+    NewMigration, NewMoveRequest, NodeRegistration, NodeSigningKey, PromotionRequest,
+    ReplicaSetChange, Reservation, Revision, SigningKeyState, TenantId, TransferRequest, Versioned,
+    WatchScope, Watcher,
 };
 use parking_lot::Mutex;
 
@@ -550,6 +551,8 @@ impl ControlPlane for LayoutPlane {
         fn remove_move(&self, graph: GraphId, expected: Revision) -> ();
         fn claim(&self, request: ClaimRequest) -> Versioned<Claim>;
         fn adopt(&self, request: ClaimRequest, previous_owner: ClusterNodeId) -> Versioned<Claim>;
+        fn set_replicas(&self, change: ReplicaSetChange) -> Versioned<CatalogEntry>;
+        fn promote(&self, request: PromotionRequest) -> Versioned<Claim>;
         fn release(&self, graph: GraphId, owner: ClusterNodeId, epoch: Epoch) -> ();
         fn claim_of(&self, graph: GraphId) -> Option<Versioned<Claim>>;
         fn begin_migration(&self, request: NewMigration) -> Versioned<MigrationRecord>;

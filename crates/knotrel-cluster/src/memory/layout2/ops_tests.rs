@@ -9,7 +9,8 @@ use super::super::kv::Entry;
 use super::super::values::Kid;
 use super::*;
 use crate::model::{
-    ClaimRequest, CutoverPosition, GraphState, NewGraph, NewMigration, ReservationRequest, Room,
+    ClaimRequest, CutoverPosition, GraphState, NewGraph, NewMigration, PromotionRequest,
+    ReplicaAck, ReplicaSet, ReplicaSetChange, ReservationRequest, Room,
 };
 use crate::rules::{self, Plan};
 
@@ -71,7 +72,7 @@ impl Fixture {
         writer: &str,
         rule: impl FnOnce(&LogicalView<'_, '_>) -> ControlPlaneResult<Plan<T>>,
     ) -> ControlPlaneResult<Vec<Txn>> {
-        prepare(&self.plane, &id(writer), false, &Self::scope(), rule).map(|p| p.txns)
+        prepare(&self.plane, &id(writer), Adoption::No, &Self::scope(), rule).map(|p| p.txns)
     }
 
     /// Prepares and applies `rule` as `writer`'s transition.
@@ -80,7 +81,8 @@ impl Fixture {
         writer: &ClusterNodeId,
         rule: impl FnOnce(&LogicalView<'_, '_>) -> ControlPlaneResult<Plan<T>>,
     ) {
-        let prepared = prepare(&self.plane, writer, false, &Self::scope(), rule).expect("prepares");
+        let prepared =
+            prepare(&self.plane, writer, Adoption::No, &Self::scope(), rule).expect("prepares");
         submit(&mut self.plane, prepared).expect("applies");
     }
 
@@ -218,6 +220,7 @@ fn new_entry(owner: &str, epoch: u64) -> CatalogEntry {
         epoch: Epoch::new(epoch),
         state: GraphState::Loading,
         created_at_ms: 0,
+        replica_set: None,
     }
 }
 
@@ -752,4 +755,491 @@ fn a_failed_reply_keeps_a_request_that_already_failed() {
             reason: "first".to_owned()
         }
     );
+}
+
+// ----- Replica sets and promotions (ADR 0042, ADR 0056) -----------------------
+
+fn ids(names: &[&str]) -> BTreeSet<ClusterNodeId> {
+    names.iter().map(|name| id(name)).collect()
+}
+
+fn replica_set(replicas: &[&str], in_sync: &[&str], epoch: u64) -> ReplicaSet {
+    ReplicaSet {
+        replicas: ids(replicas),
+        in_sync: ids(in_sync),
+        ack: ReplicaAck::InSync { min_in_sync: 2 },
+        epoch: Epoch::new(epoch),
+    }
+}
+
+const SAFE: Adoption = Adoption::PromotedCandidate {
+    accept_data_loss: false,
+};
+const LOSSY: Adoption = Adoption::PromotedCandidate {
+    accept_data_loss: true,
+};
+
+impl Fixture {
+    /// a leads g at epoch 1, with replicas b (in sync) and c (not).
+    fn replicated() -> Self {
+        let mut fixture = Self::active();
+        for in_sync in [&["a"][..], &["a", "b"]] {
+            let change = fixture.change(Some(replica_set(&["b", "c"], in_sync, 1)));
+            fixture.step(&id("a"), |view| rules::set_replicas(view, change));
+        }
+        fixture
+    }
+
+    /// A change of g by a at epoch 1, from the entry readers show.
+    fn change(&self, set: Option<ReplicaSet>) -> ReplicaSetChange {
+        ReplicaSetChange {
+            graph: gid("g"),
+            leader: id("a"),
+            epoch: Epoch::new(1),
+            expected: self
+                .plane
+                .reader()
+                .entry(&gid("g"))
+                .expect("entry")
+                .revision,
+            set,
+        }
+    }
+
+    fn set_replicas(&self, set: Option<ReplicaSet>) -> ControlPlaneResult<Vec<Txn>> {
+        let change = self.change(set);
+        self.prepare("a", |view| rules::set_replicas(view, change))
+    }
+
+    fn release(&mut self, x: &str, epoch: u64) {
+        let x = id(x);
+        let owner = x.clone();
+        self.step(&x, |view| {
+            rules::release(view, &gid("g"), &owner, Epoch::new(epoch))
+        });
+    }
+
+    /// The operator's half of a promotion of `x` at epoch `e`.
+    fn request_promotion(&self, x: &str, e: u64, lossy: bool) -> ControlPlaneResult<Txn> {
+        promotion_write(
+            &self.plane,
+            &Self::scope(),
+            &gid("g"),
+            Epoch::new(e),
+            &id(x),
+            lossy,
+        )
+        .0
+    }
+
+    /// The candidate's half, prepared but not applied.
+    fn promotion(&self, x: &str, e: u64, adoption: Adoption) -> ControlPlaneResult<Vec<Txn>> {
+        let request = PromotionRequest {
+            claim: ClaimRequest {
+                graph: gid("g"),
+                node: id(x),
+                lease: self.leases[&id(x)],
+                expected_epoch: Epoch::new(e),
+            },
+            accept_data_loss: adoption.operator().1,
+        };
+        prepare(&self.plane, &id(x), adoption, &Self::scope(), |view| {
+            rules::promote(view, request)
+        })
+        .map(|p| p.txns)
+    }
+
+    fn apply(&mut self, txn: &Txn) -> bool {
+        self.plane.kv.apply(txn).is_ok()
+    }
+
+    fn owner(&self) -> (ClusterNodeId, u64) {
+        let entry = self.entry();
+        (entry.owner, entry.epoch.get())
+    }
+}
+
+#[track_caller]
+fn conflict_in<T>(result: ControlPlaneResult<T>) -> Conflict {
+    match result {
+        Err(ControlPlaneError::Conflict(conflict)) => conflict,
+        Err(other) => panic!("expected a conflict, got {other:?}"),
+        Ok(_) => panic!("expected a conflict"),
+    }
+}
+
+#[test]
+fn only_the_leader_changes_the_replica_set() {
+    let mut fixture = Fixture::replicated();
+    let set = replica_set(&["b", "c"], &["a", "b"], 1);
+    assert_eq!(fixture.entry().replica_set, Some(set.clone()));
+
+    let base = fixture.change(Some(set));
+    let by_b = ReplicaSetChange {
+        leader: id("b"),
+        set: Some(replica_set(&["a"], &["b"], 1)),
+        ..base.clone()
+    };
+    refused_as(
+        fixture.prepare("b", |view| rules::set_replicas(view, by_b)),
+        &Conflict::NotOwner { owner: id("a") },
+    );
+    let later = ReplicaSetChange {
+        epoch: Epoch::new(2),
+        set: Some(replica_set(&["b"], &["a"], 2)),
+        ..base.clone()
+    };
+    refused_as(
+        fixture.prepare("a", |view| rules::set_replicas(view, later)),
+        &Conflict::EpochMismatch {
+            current: Epoch::new(1),
+        },
+    );
+    let stale = ReplicaSetChange {
+        expected: Revision::new(1),
+        ..base.clone()
+    };
+    refused_as(
+        fixture.prepare("a", |view| rules::set_replicas(view, stale)),
+        &Conflict::RevisionMismatch {
+            current: Some(base.expected),
+        },
+    );
+    fixture.release("a", 1);
+    refused_as(fixture.set_replicas(None), &Conflict::ClaimNotHeld);
+}
+
+#[test]
+fn a_new_replica_is_registered_not_drained_and_not_in_sync() {
+    let mut fixture = Fixture::active();
+    for (set, why) in [
+        (replica_set(&["b"], &["a", "b"], 1), "not in sync yet"),
+        (replica_set(&["b"], &["a"], 2), "leader's epoch"),
+        (replica_set(&["a"], &["a"], 1), "not one of its replicas"),
+        (replica_set(&["b"], &["b"], 1), "always in sync"),
+        (replica_set(&["b"], &["a", "c"], 1), "or a replica"),
+        (replica_set(&["b", "c", "d"], &["a"], 1), "at most two"),
+        (
+            ReplicaSet {
+                ack: ReplicaAck::InSync { min_in_sync: 4 },
+                ..replica_set(&["b"], &["a"], 1)
+            },
+            "from 1 to 3",
+        ),
+    ] {
+        refused_as_gap(fixture.set_replicas(Some(set)), why);
+    }
+    refused_as(
+        fixture.set_replicas(Some(replica_set(&["d"], &["a"], 1))),
+        &Conflict::NodeNotRegistered,
+    );
+    let drain = Drain {
+        node: id("c"),
+        force: false,
+        requested_at_ms: 0,
+    };
+    fixture.step(&id("c"), |view| rules::mark_drain(view, drain));
+    refused_as(
+        fixture.set_replicas(Some(replica_set(&["c"], &["a"], 1))),
+        &Conflict::NodeDraining,
+    );
+    assert!(
+        fixture
+            .set_replicas(Some(replica_set(&["b"], &["a"], 1)))
+            .is_ok()
+    );
+}
+
+#[test]
+fn replication_and_moves_exclude_each_other() {
+    let mut moving = Fixture::active();
+    moving.begin();
+    refused_as(
+        moving.set_replicas(Some(replica_set(&["b"], &["a"], 1))),
+        &Conflict::MigrationOpen,
+    );
+
+    let fixture = Fixture::replicated();
+    let request = NewMigration {
+        graph: gid("g"),
+        source: id("a"),
+        destination: id("b"),
+        token: TransferToken::from_hex(&format!("{:064x}", 1)).expect("hex"),
+    };
+    refused_as(
+        fixture.prepare("a", |view| rules::begin_migration(view, request)),
+        &Conflict::GraphReplicated,
+    );
+    let request = crate::model::NewMoveRequest {
+        graph: gid("g"),
+        destination: id("b"),
+        reservation: ReservationRequest {
+            bytes: 1,
+            registration: Revision::new(1),
+            room: Room::UNBOUNDED,
+        },
+        now_ms: 0,
+    };
+    refused_as(
+        fixture.prepare("a", |view| rules::request_move(view, request)),
+        &Conflict::GraphReplicated,
+    );
+}
+
+/// An owner that claims its graph again keeps the in-sync set; an adopter
+/// starts alone, and never carries the promise of the lost owner's set.
+#[test]
+fn a_claim_keeps_the_in_sync_set_and_an_adoption_resets_it() {
+    let mut fixture = Fixture::replicated();
+    fixture.release("a", 1);
+    fixture.claim("a");
+    assert_eq!(
+        fixture.entry().replica_set,
+        Some(replica_set(&["b", "c"], &["a", "b"], 1))
+    );
+    fixture.release("a", 2);
+
+    let request = ClaimRequest {
+        graph: gid("g"),
+        node: id("c"),
+        lease: fixture.leases[&id("c")],
+        expected_epoch: Epoch::new(2),
+    };
+    let prepared = prepare(
+        &fixture.plane,
+        &id("c"),
+        Adoption::Combined,
+        &Fixture::scope(),
+        |view| rules::claim(view, request, Some(&id("a"))),
+    )
+    .expect("prepares");
+    submit(&mut fixture.plane, prepared).expect("applies");
+    assert_eq!(fixture.owner(), (id("c"), 3));
+    assert_eq!(
+        fixture.entry().replica_set,
+        Some(replica_set(&["b"], &["c"], 3))
+    );
+}
+
+#[test]
+fn a_promotion_makes_the_replica_the_only_member_in_sync() {
+    let mut fixture = Fixture::replicated();
+    assert_eq!(
+        conflict_in(fixture.request_promotion("b", 1, false)),
+        Conflict::ClaimHeld {
+            owner: id("a"),
+            epoch: Epoch::new(1)
+        }
+    );
+    fixture.release("a", 1);
+    assert_eq!(
+        conflict_in(fixture.request_promotion("b", 2, false)),
+        Conflict::EpochMismatch {
+            current: Epoch::new(1)
+        }
+    );
+    assert_eq!(
+        conflict_in(fixture.request_promotion("a", 1, true)),
+        Conflict::NotAReplica
+    );
+    // Without the operator's record, nothing.
+    refused_as(
+        fixture.promotion("b", 1, SAFE),
+        &Conflict::NotOwner { owner: id("a") },
+    );
+    let request = fixture.request_promotion("b", 1, false).expect("allowed");
+    assert!(fixture.apply(&request));
+    let txns = fixture.promotion("b", 1, SAFE).expect("prepares");
+    assert_eq!(txns.len(), 1, "the candidate writes only its own keys");
+    assert!(fixture.apply(&txns[0]));
+
+    assert_eq!(fixture.owner(), (id("b"), 2));
+    assert_eq!(
+        fixture.entry().replica_set,
+        Some(replica_set(&["a", "c"], &["b"], 2))
+    );
+    let claim = fixture.plane.reader().claim(&gid("g")).expect("claimed");
+    assert_eq!(claim.value.owner, id("b"));
+    assert_eq!(claim.value.epoch, Epoch::new(2));
+
+    // The old leader rewrites its own record: readers still show b.
+    let mut record = fixture.record("a");
+    record.epoch = Epoch::new(9);
+    fixture.plane.kv.seed(
+        graph_key(&id("a"), &gid("g")),
+        Value::Record(Box::new(record)),
+    );
+    assert_eq!(fixture.owner(), (id("b"), 2));
+}
+
+/// The epoch a promoted node serves at is above every stored record, and
+/// its replica set carries that epoch.
+#[test]
+fn a_promotion_takes_an_epoch_above_every_stored_record() {
+    let mut fixture = Fixture::replicated();
+    fixture.release("a", 1);
+    // A record of c that nothing justifies, at a higher epoch.
+    let mut record = fixture.record("a");
+    record.epoch = Epoch::new(6);
+    record.received = Epoch::new(6);
+    fixture.plane.kv.seed(
+        graph_key(&id("c"), &gid("g")),
+        Value::Record(Box::new(record)),
+    );
+    let request = fixture.request_promotion("b", 1, false).expect("allowed");
+    assert!(fixture.apply(&request));
+    let txns = fixture.promotion("b", 1, SAFE).expect("prepares");
+    assert!(fixture.apply(&txns[0]));
+    assert_eq!(fixture.owner(), (id("b"), 7));
+    let set = fixture.entry().replica_set.expect("replicated");
+    assert_eq!(set.epoch, Epoch::new(7));
+}
+
+#[test]
+fn losing_acknowledged_writes_needs_the_operators_consent() {
+    let mut fixture = Fixture::replicated();
+    fixture.release("a", 1);
+    assert_eq!(
+        conflict_in(fixture.request_promotion("c", 1, false)),
+        Conflict::NotInSync
+    );
+    // At level `leader`, no replica is known to have every write.
+    let set = ReplicaSet {
+        ack: ReplicaAck::Leader,
+        ..replica_set(&["b"], &["a", "b"], 1)
+    };
+    assert!(!set.has_every_acknowledged_write(&id("b")));
+
+    let request = fixture.request_promotion("c", 1, true).expect("accepted");
+    assert!(fixture.apply(&request));
+    refused_as(fixture.promotion("c", 1, SAFE), &Conflict::NotInSync);
+    let txns = fixture.promotion("c", 1, LOSSY).expect("prepares");
+    assert!(fixture.apply(&txns[0]));
+    assert_eq!(fixture.owner(), (id("c"), 2));
+}
+
+/// The consent and the kind are the operator's: a candidate cannot add
+/// them to a record that does not give them.
+#[test]
+fn a_candidate_cannot_widen_what_the_operator_allowed() {
+    let mut fixture = Fixture::replicated();
+    fixture.release("a", 1);
+    let refused = Conflict::NotOwner { owner: id("a") };
+    let request = fixture.request_promotion("b", 1, false).expect("allowed");
+    assert!(fixture.apply(&request));
+    refused_as(fixture.promotion("b", 1, LOSSY), &refused);
+    // A promotion's record proves no exclusion, so it allows no adoption.
+    let adopt = |fixture: &Fixture| {
+        let request = ClaimRequest {
+            graph: gid("g"),
+            node: id("b"),
+            lease: fixture.leases[&id("b")],
+            expected_epoch: Epoch::new(1),
+        };
+        prepare(
+            &fixture.plane,
+            &id("b"),
+            Adoption::CandidateOnly,
+            &Fixture::scope(),
+            |view| rules::claim(view, request, Some(&id("a"))),
+        )
+        .map(|p| p.txns)
+    };
+    refused_as(adopt(&fixture), &refused);
+    // Nor the other way round.
+    let adoption = operator_write(
+        &fixture.plane,
+        OperatorKind::Adoption,
+        &gid("g"),
+        Epoch::new(1),
+        &id("b"),
+    )
+    .expect("assignable");
+    assert!(fixture.apply(&adoption));
+    refused_as(fixture.promotion("b", 1, SAFE), &refused);
+    assert!(adopt(&fixture).is_ok());
+}
+
+/// Whatever lands first between a promotion's read and its transaction
+/// makes the other fail.
+#[test]
+fn a_promotion_and_its_rivals_exclude_each_other() {
+    let ready = || {
+        let mut fixture = Fixture::replicated();
+        fixture.release("a", 1);
+        let request = fixture.request_promotion("b", 1, false).expect("allowed");
+        assert!(fixture.apply(&request));
+        fixture
+    };
+    let claim_by_a = |fixture: &Fixture| {
+        let request = ClaimRequest {
+            graph: gid("g"),
+            node: id("a"),
+            lease: fixture.leases[&id("a")],
+            expected_epoch: Epoch::new(1),
+        };
+        fixture
+            .prepare("a", |view| rules::claim(view, request, None))
+            .expect("prepares")
+    };
+
+    // The old leader claims its graph again.
+    for promotion_first in [true, false] {
+        let mut fixture = ready();
+        let promotion = fixture.promotion("b", 1, SAFE).expect("prepares");
+        let claim = claim_by_a(&fixture);
+        let (first, second, owner) = if promotion_first {
+            (&promotion[0], &claim[0], "b")
+        } else {
+            (&claim[0], &promotion[0], "a")
+        };
+        assert!(fixture.apply(first));
+        assert!(!fixture.apply(second), "promotion first: {promotion_first}");
+        assert_eq!(fixture.owner(), (id(owner), 2));
+    }
+
+    // It claims again, removes b from the in-sync set and stops: neither
+    // the prepared promotion nor the operator's old record promotes b.
+    let mut fixture = ready();
+    let promotion = fixture.promotion("b", 1, SAFE).expect("prepares");
+    fixture.claim("a");
+    let change = ReplicaSetChange {
+        epoch: Epoch::new(2),
+        ..fixture.change(Some(replica_set(&["b", "c"], &["a"], 2)))
+    };
+    fixture.step(&id("a"), |view| rules::set_replicas(view, change));
+    fixture.release("a", 2);
+    assert!(!fixture.apply(&promotion[0]));
+    refused_as(
+        fixture.promotion("b", 1, SAFE),
+        &Conflict::EpochMismatch {
+            current: Epoch::new(2),
+        },
+    );
+    refused_as(fixture.promotion("b", 2, SAFE), &Conflict::NotInSync);
+
+    // The operator names another candidate meanwhile.
+    let mut fixture = ready();
+    let promotion = fixture.promotion("b", 1, SAFE).expect("prepares");
+    let request = fixture.request_promotion("c", 1, true).expect("accepted");
+    assert!(fixture.apply(&request));
+    assert!(!fixture.apply(&promotion[0]));
+    let txns = fixture.promotion("c", 1, LOSSY).expect("prepares");
+    assert!(fixture.apply(&txns[0]));
+    assert_eq!(fixture.owner(), (id("c"), 2));
+}
+
+#[test]
+fn a_change_of_the_set_sent_before_a_promotion_never_applies_after_it() {
+    let mut fixture = Fixture::replicated();
+    let late = fixture
+        .set_replicas(Some(replica_set(&["b", "c"], &["a"], 1)))
+        .expect("prepares");
+    fixture.release("a", 1);
+    let request = fixture.request_promotion("b", 1, false).expect("allowed");
+    assert!(fixture.apply(&request));
+    let txns = fixture.promotion("b", 1, SAFE).expect("prepares");
+    assert!(fixture.apply(&txns[0]));
+    assert!(!fixture.apply(&late[0]));
+    assert_eq!(fixture.owner(), (id("b"), 2));
 }

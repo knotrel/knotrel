@@ -14,8 +14,8 @@ use knotrel_cluster::{
     BoxFuture, CatalogEntry, Claim, ClaimRequest, ClusterNodeId, ControlPlane, ControlPlaneError,
     ControlPlaneResult, CreateOutcome, CutoverPosition, Drain, Epoch, EtcdClusterId, GraphId,
     GraphPage, LeaseGrant, LeaseId, LeaseTtl, MemoryClient, MigrationRecord, MoveRequest, NewGraph,
-    NewMigration, NewMoveRequest, NodeRegistration, Reservation, Revision, TenantId,
-    TransferRequest, Versioned, WatchScope, Watcher,
+    NewMigration, NewMoveRequest, NodeRegistration, PromotionRequest, ReplicaSetChange,
+    Reservation, Revision, TenantId, TransferRequest, Versioned, WatchScope, Watcher,
 };
 
 /// One scripted step, for the next call of an operation.
@@ -114,6 +114,8 @@ impl ControlPlane for Scripted {
         create_graph(request: NewGraph) -> CreateOutcome;
         activate_graph(graph: GraphId, owner: ClusterNodeId, epoch: Epoch) -> Versioned<CatalogEntry>;
         update_record(graph: GraphId, expected: Revision, record: String) -> Versioned<CatalogEntry>;
+        set_replicas(change: ReplicaSetChange) -> Versioned<CatalogEntry>;
+        promote(request: PromotionRequest) -> Versioned<Claim>;
         mark_deleting(graph: GraphId, expected: Revision) -> Versioned<CatalogEntry>;
         remove_graph(graph: GraphId, expected: Revision, by: ClusterNodeId) -> ();
         graph(graph: GraphId) -> Option<Versioned<CatalogEntry>>;

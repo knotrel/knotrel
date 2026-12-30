@@ -35,8 +35,9 @@ use knotrel_cluster::{
     ControlPlaneError, ControlPlaneResult, CreateOutcome, CreatedRegistration, CutoverPosition,
     Drain, Epoch, EtcdClusterId, GraphId, GraphPage, LeaseGrant, LeaseId, LeaseTtl,
     MigrationRecord, MigrationState, MoveRequest, NewGraph, NewMigration, NewMoveRequest,
-    NodeRegistration, Reservation, Revision, TenantId, TransferRequest, TransferStep,
-    TransferStepStatement, TransferToken, Versioned, WatchScope, Watcher,
+    NodeRegistration, PromotionRequest, ReplicaSetChange, Reservation, Revision, TenantId,
+    TransferRequest, TransferStep, TransferStepStatement, TransferToken, Versioned, WatchScope,
+    Watcher,
 };
 use parking_lot::Mutex;
 
@@ -272,6 +273,7 @@ pub(crate) fn conflict_name(conflict: &Conflict) -> (&'static str, Option<String
         }
         Conflict::MoveRequestNotFound => ("move_request_not_found", None),
         Conflict::NodeDraining => ("node_draining", None),
+        Conflict::GraphReplicated => ("graph_replicated", None),
         Conflict::EpochExhausted => ("epoch_exhausted", None),
         // Re-read and decide again.
         Conflict::RevisionMismatch { .. } | Conflict::MigrationState { .. } => {
@@ -307,6 +309,7 @@ fn conflict_from(name: &str, detail: Option<&str>) -> Conflict {
         }),
         "move_request_not_found" => Conflict::MoveRequestNotFound,
         "node_draining" => Conflict::NodeDraining,
+        "graph_replicated" => Conflict::GraphReplicated,
         "epoch_exhausted" => Conflict::EpochExhausted,
         "revision_mismatch" => Conflict::RevisionMismatch { current: None },
         _ => Conflict::TransferRefused,
@@ -356,6 +359,8 @@ impl ControlPlane for ViaSource {
         fn remove_move(&self, graph: GraphId, expected: Revision) -> ();
         fn claim(&self, request: ClaimRequest) -> Versioned<Claim>;
         fn adopt(&self, request: ClaimRequest, previous_owner: ClusterNodeId) -> Versioned<Claim>;
+        fn set_replicas(&self, change: ReplicaSetChange) -> Versioned<CatalogEntry>;
+        fn promote(&self, request: PromotionRequest) -> Versioned<Claim>;
         fn release(&self, graph: GraphId, owner: ClusterNodeId, epoch: Epoch) -> ();
         fn claim_of(&self, graph: GraphId) -> Option<Versioned<Claim>>;
         fn enter_cutover(&self, graph: GraphId, expected: Revision, position: CutoverPosition) -> Versioned<MigrationRecord>;

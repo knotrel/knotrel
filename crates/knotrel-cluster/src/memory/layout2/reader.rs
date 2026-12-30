@@ -399,6 +399,7 @@ impl<'a> Reader<'a> {
                 epoch,
                 state: record.state,
                 created_at_ms: record.created_at_ms,
+                replica_set: record.replica_set.clone(),
             },
             revision: Revision::new(mod_rev),
         })

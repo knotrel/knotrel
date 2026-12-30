@@ -77,6 +77,15 @@ use super::values::{
 // ----- Parameters ---------------------------------------------------------------
 
 /// Lease time to live.
+/// The operator's and the adopter's transactions together, for an adoption.
+fn combined(adopt: bool) -> ops::Adoption {
+    if adopt {
+        ops::Adoption::Combined
+    } else {
+        ops::Adoption::No
+    }
+}
+
 const TTL_MS: u64 = 10_000;
 /// The clock-rate bound ρ, in parts per million (1 %).
 const RHO_PPM: u64 = 10_000;
@@ -969,7 +978,7 @@ impl World {
         rule: impl FnOnce(&LogicalView<'_, '_>) -> ControlPlaneResult<Plan<T>>,
     ) {
         let scope = self.scope(graph);
-        let Ok(prepared) = ops::prepare(&self.plane, writer, adopt, &scope, rule) else {
+        let Ok(prepared) = ops::prepare(&self.plane, writer, combined(adopt), &scope, rule) else {
             return;
         };
         if prepared.txns.is_empty() {
@@ -3336,6 +3345,7 @@ impl World {
                     received,
                     receipt: if self.rng.chance(85) { receipt } else { None },
                     phase,
+                    replica_set: None,
                 };
                 let mut ops = vec![Op::Put {
                     key: graph_key(&me, &g),
@@ -4010,6 +4020,7 @@ impl World {
             received: Epoch::ZERO,
             receipt: None,
             phase: Phase::Holding,
+            replica_set: None,
         };
         // It hands the graph at once to an honest node, with a genuine
         // receipt: the honest node is the holder from then on.
@@ -5102,7 +5113,8 @@ mod operator_record_overwrite {
             tenants: vec![tenant()],
             nodes: vec![id("a"), id("b"), id("c")],
         };
-        ops::prepare(plane, writer, adopt, &scope, rule).map(|prepared| prepared.txns)
+        ops::prepare(plane, writer, super::combined(adopt), &scope, rule)
+            .map(|prepared| prepared.txns)
     }
 
     fn register(plane: &mut Plane, x: &ClusterNodeId) -> LeaseId {
@@ -5259,6 +5271,7 @@ mod operator_record_overwrite {
             received: Epoch::new(2),
             receipt: None,
             phase: Phase::Holding,
+            replica_set: None,
         };
         let txn = ops::operator_write(&plane, OperatorKind::Adoption, &g, Epoch::new(1), &b)
             .expect("assignable");
@@ -5656,7 +5669,7 @@ mod operator_record_overwrite {
             tenants: vec![tenant()],
             nodes: ids.to_vec(),
         };
-        ops::prepare(plane, writer, false, &scope, rule).map(|prepared| prepared.txns)
+        ops::prepare(plane, writer, ops::Adoption::No, &scope, rule).map(|prepared| prepared.txns)
     }
 
     fn graph_for(plane: &Plane, owner: &ClusterNodeId, g: &GraphId) -> NewGraph {
@@ -6563,7 +6576,7 @@ mod exclusion {
             let expected = shown.record.revision;
             let graph = g.clone();
             let scope = w.scope(Some(&g));
-            ops::prepare(&w.plane, &a, false, &scope, |view| {
+            ops::prepare(&w.plane, &a, ops::Adoption::No, &scope, |view| {
                 rules::commit_migration(view, &graph, expected)
             })
             .expect("a can commit")
@@ -6669,7 +6682,7 @@ mod exclusion {
                 expected_epoch: entry.value.epoch,
             };
             let scope = w.scope(Some(&g));
-            ops::prepare(&w.plane, &a, false, &scope, |view| {
+            ops::prepare(&w.plane, &a, ops::Adoption::No, &scope, |view| {
                 rules::claim(view, request, None)
             })
             .err()

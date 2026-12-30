@@ -539,6 +539,7 @@ fn move_failure(error: &ControlPlaneError) -> Response {
             Conflict::GraphNotFound => return crate::graphs::not_found(),
             Conflict::GraphState { .. } => "the graph is not active",
             Conflict::MigrationOpen => "a move of the graph is under way",
+            Conflict::GraphReplicated => "a replicated graph cannot be moved this way",
             Conflict::MoveRequested { .. } => "a move of the graph is already requested",
             Conflict::NodeNotRegistered => "the destination is not registered",
             Conflict::NodeDraining => "the destination is being drained",

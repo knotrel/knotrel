@@ -98,6 +98,8 @@ pub(crate) enum Who {
     /// This node, adopting with the operator record the operator tool wrote
     /// (ADR 0047 decision 2).
     Adopter,
+    /// This node, promoted by the operator record that names it.
+    Promoted { accept_data_loss: bool },
 }
 
 /// Reads of layout 2 at one etcd revision, shared by the nodes' client and
@@ -797,6 +799,12 @@ fn prepare_as<T: Send + 'static>(
         match who {
             Who::Node => (Some(me.clone()), Adoption::No),
             Who::Adopter => (Some(me.clone()), Adoption::CandidateOnly),
+            Who::Promoted { accept_data_loss } => (
+                Some(me.clone()),
+                Adoption::PromotedCandidate {
+                    accept_data_loss: *accept_data_loss,
+                },
+            ),
             Who::Holder(graph) => (
                 reader.current(graph).holder().map(|(node, _)| node.clone()),
                 Adoption::No,

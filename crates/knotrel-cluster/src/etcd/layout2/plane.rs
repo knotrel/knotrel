@@ -30,7 +30,8 @@ use crate::memory::diff;
 use crate::model::{
     CatalogEntry, Change, Claim, ClaimRequest, CreateOutcome, CutoverPosition, Drain, GraphPage,
     LeaseGrant, MigrationRecord, MoveRequest, NewGraph, NewMigration, NewMoveRequest,
-    NodeRegistration, Reservation, TransferRequest, Versioned, WatchEvent, WatchScope,
+    NodeRegistration, PromotionRequest, ReplicaSetChange, Reservation, TransferRequest, Versioned,
+    WatchEvent, WatchScope,
 };
 use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, CreatedRegistration, Watcher};
 use crate::rules;
@@ -462,6 +463,39 @@ impl ControlPlane for EtcdLayout2 {
             })
             .await?;
             self.claimed(request.graph, &request.node).await
+        })
+    }
+
+    fn set_replicas(
+        &self,
+        change: ReplicaSetChange,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
+        Box::pin(async move {
+            self.as_me(&change.leader)?;
+            let graphs = [change.graph.clone()];
+            self.transact(Who::Node, &graphs, &[], |view| {
+                rules::set_replicas(view, change.clone())
+            })
+            .await
+        })
+    }
+
+    fn promote(
+        &self,
+        request: PromotionRequest,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>> {
+        Box::pin(async move {
+            self.as_me(&request.claim.node)?;
+            let graphs = [request.claim.graph.clone()];
+            let who = Who::Promoted {
+                accept_data_loss: request.accept_data_loss,
+            };
+            self.transact(who, &graphs, &[], |view| {
+                rules::promote(view, request.clone())
+            })
+            .await?;
+            self.claimed(request.claim.graph.clone(), &request.claim.node)
+                .await
         })
     }
 

@@ -227,6 +227,26 @@ the third, a copy never caught up.
   log instead of the last epoch alone, so the leader finds the exact point
   where two logs part in one answer.
 
+Added on 2026-12-30 with step 3, the control plane:
+
+- **Claims and the in-sync set.** An owner that claims its graph again keeps
+  the set: each member still has every committed record. A node that adopts the
+  graph (ADR 0042 decision 9) starts as the only member, like a promoted one,
+  and the lost owner is not listed as a replica.
+- **What the operator's record allows.** The promotion's record states whether
+  data loss is accepted, and the candidate's transaction checks it. A promotion
+  record does not allow an adoption, which may ignore an open cutover because
+  its record proves the exclusion of the old owner (ADR 0051); nor the reverse.
+- **Moves.** A replicated graph refuses an ordinary move, and replication
+  cannot start during one. The switchover of ADR 0042 decision 4 comes with
+  step 6.
+- **Back to layout 1.** The rollback of the layout upgrade refuses while a graph
+  is replicated. It now checks this, and the other operations in flight, before
+  it takes the nodes' write roles away, so the nodes can start again and finish
+  them.
+- **Capability gate.** The check is in place, but no node states a protocol
+  version until step 4 serves the fetch route.
+
 ## Alternatives considered
 
 - **Keep the write lock until the replicas confirm,** as accepted. Every query

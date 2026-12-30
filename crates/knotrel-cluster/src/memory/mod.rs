@@ -23,7 +23,8 @@ use crate::ids::{
 use crate::model::{
     CatalogEntry, Change, Claim, ClaimRequest, CreateOutcome, CutoverPosition, Drain, GraphPage,
     LeaseGrant, MigrationRecord, MoveRequest, NewGraph, NewMigration, NewMoveRequest,
-    NodeRegistration, Reservation, TransferRequest, Versioned, WatchEvent, WatchScope,
+    NodeRegistration, PromotionRequest, ReplicaSetChange, Reservation, TransferRequest, Versioned,
+    WatchEvent, WatchScope,
 };
 use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, TenantState, View, Write};
@@ -33,7 +34,7 @@ pub(crate) mod layout2;
 #[cfg(test)]
 mod tests;
 
-use layout2::ops::{self as per_node, Plane, Scope};
+use layout2::ops::{self as per_node, Adoption, Plane, Scope};
 
 /// A clock that moves only when told to, shared by everything that clones
 /// it.
@@ -517,6 +518,11 @@ enum Who {
     MigrationSource(GraphId),
     /// This node, adopting with an operator record.
     Adopter(ClusterNodeId),
+    /// This node, promoted by an operator record.
+    Promoted {
+        node: ClusterNodeId,
+        accept_data_loss: bool,
+    },
 }
 
 /// The view a rule reads: the shared state or a layout-2 logical view.
@@ -761,27 +767,32 @@ impl State {
                 .extend(t.creations.iter().map(|entry| entry.graph.clone()));
         }
         let plane = self.per_node.as_mut().expect("on layout 2");
-        let (writer, adopt) = {
+        let (writer, adoption) = {
             let reader = plane.reader();
             match who {
-                Who::Node(node) => (Some(node), false),
-                Who::Adopter(node) => (Some(node), true),
+                Who::Node(node) => (Some(node), Adoption::No),
+                Who::Adopter(node) => (Some(node), Adoption::Combined),
+                Who::Promoted {
+                    node,
+                    accept_data_loss,
+                } => (Some(node), Adoption::Promoted { accept_data_loss }),
                 Who::Holder(graph) => (
                     reader
                         .current(&graph)
                         .holder()
                         .map(|(node, _)| node.clone()),
-                    false,
+                    Adoption::No,
                 ),
                 Who::MoveDestination(graph) => (
                     reader
                         .move_request(&graph)
                         .map(|shown| shown.request.value.destination),
-                    false,
+                    Adoption::No,
                 ),
-                Who::MigrationSource(graph) => {
-                    (reader.migration(&graph).map(|shown| shown.source), false)
-                }
+                Who::MigrationSource(graph) => (
+                    reader.migration(&graph).map(|shown| shown.source),
+                    Adoption::No,
+                ),
             }
         };
         let Some(writer) = writer else {
@@ -802,12 +813,22 @@ impl State {
             return Ok(plan.finish(Revision::new(plane.kv.revision())));
         };
         plane.provision(&writer);
-        let prepared = per_node::prepare(plane, &writer, adopt, &scope, |view| {
+        let prepared = per_node::prepare(plane, &writer, adoption, &scope, |view| {
             rule(&AnyView::PerNode(view))
         });
         let result = prepared.and_then(|prepared| per_node::submit(plane, prepared));
         self.sync();
         result.map(|(_, value)| value)
+    }
+
+    /// Replica sets exist only on layout 2 (ADR 0056 decision 8).
+    fn needs_layout2(&self) -> ControlPlaneResult<()> {
+        match self.per_node {
+            Some(_) => Ok(()),
+            None => Err(ControlPlaneError::Conflict(
+                Conflict::ReplicationUnsupported,
+            )),
+        }
     }
 
     /// The claim a claim transaction just wrote: on layout 2 its epoch may
@@ -1376,6 +1397,38 @@ impl ControlPlane for MemoryClient {
             let graph = request.graph.clone();
             state.transact(who, std::slice::from_ref(&graph), |view| {
                 rules::claim(view, request, Some(&previous_owner))
+            })?;
+            state.claimed(&graph)
+        })
+    }
+
+    fn set_replicas(
+        &self,
+        change: ReplicaSetChange,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
+        self.run(move |state, _| {
+            state.needs_layout2()?;
+            let who = Who::Node(change.leader.clone());
+            let graph = change.graph.clone();
+            state.transact(who, std::slice::from_ref(&graph), |view| {
+                rules::set_replicas(view, change)
+            })
+        })
+    }
+
+    fn promote(
+        &self,
+        request: PromotionRequest,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>> {
+        self.run(move |state, _| {
+            state.needs_layout2()?;
+            let who = Who::Promoted {
+                node: request.claim.node.clone(),
+                accept_data_loss: request.accept_data_loss,
+            };
+            let graph = request.claim.graph.clone();
+            state.transact(who, std::slice::from_ref(&graph), |view| {
+                rules::promote(view, request)
             })?;
             state.claimed(&graph)
         })

@@ -219,4 +219,24 @@ impl Layout2Operator {
     ) -> ControlPlaneResult<Epoch> {
         self.operator.assign_adoption(graph, node).await
     }
+
+    /// Writes the promotion record naming `node` for `graph` at the catalog
+    /// epoch `epoch` (ADR 0042 decision 6), the tool's half of a promotion.
+    ///
+    /// # Errors
+    ///
+    /// The conflicts of [`crate::ControlPlane::promote`] about the graph
+    /// and the node; [`crate::ControlPlaneError::Invalid`] when the record
+    /// may not be written; etcd's error otherwise.
+    pub async fn assign_promotion(
+        &self,
+        graph: &GraphId,
+        node: &ClusterNodeId,
+        epoch: Epoch,
+        accept_data_loss: bool,
+    ) -> ControlPlaneResult<()> {
+        self.operator
+            .assign_promotion(graph, node, epoch, accept_data_loss)
+            .await
+    }
 }

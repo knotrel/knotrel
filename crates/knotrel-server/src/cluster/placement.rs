@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ClusterNode;
 use super::copies::CopyState;
+use super::replicas::Support;
 
 /// Pages of a tenant's catalog read to count its graphs per node under
 /// anti-affinity, and the entries per page: at most 4000 entries per
@@ -92,12 +93,9 @@ impl Capacity {
     }
 
     /// The advertised text: a JSON object with a format version `v`.
+    #[cfg(test)]
     pub(crate) fn encode(&self) -> String {
-        serde_json::to_string(&Advertised {
-            v: 1,
-            capacity: *self,
-        })
-        .expect("a capacity always encodes")
+        advertisement(*self, None)
     }
 
     /// The capacity a node advertised; `None` for text this release does
@@ -165,6 +163,27 @@ struct Advertised {
     v: u32,
     #[serde(flatten)]
     capacity: Capacity,
+    /// Releases that do not replicate neither write nor read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replication: Option<Support>,
+}
+
+/// The text a node advertises: a JSON object with a format version `v`, its
+/// capacity and what it states about replication.
+pub(crate) fn advertisement(capacity: Capacity, replication: Option<Support>) -> String {
+    serde_json::to_string(&Advertised {
+        v: 1,
+        capacity,
+        replication,
+    })
+    .expect("an advertisement always encodes")
+}
+
+/// What a node's advertisement states about replication; `None` for a node
+/// that states nothing, or for text this release does not read.
+pub(super) fn replication(text: &str) -> Option<Support> {
+    let advertised: Advertised = serde_json::from_str(text).ok()?;
+    advertised.replication.filter(|_| advertised.v == 1)
 }
 
 /// Where a new persisted graph goes.
@@ -312,6 +331,11 @@ impl ClusterNode {
             .with_tenant_quota(tenant_max_graphs as u64)
     }
 
+    /// What this node advertises now.
+    pub(super) fn advertisement(&self) -> String {
+        advertisement(self.capacity(), Support::of(self.inner.link.etcd_auth))
+    }
+
     /// How this node's graph slots are used now. Reads the local catalog:
     /// `O(graphs on this node)`.
     pub(crate) fn slots(&self) -> Slots {
@@ -352,7 +376,7 @@ impl ClusterNode {
         let Some((lease, _)) = self.lease() else {
             return Ok(());
         };
-        let advertised = self.capacity().encode();
+        let advertised = self.advertisement();
         if self.inner.registration.lock().1 == advertised {
             return Ok(());
         }
