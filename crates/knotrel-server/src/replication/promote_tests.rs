@@ -375,3 +375,41 @@ async fn a_replica_ahead_of_the_new_leader_starts_again() {
     assert_eq!(kept(n2, ".lost-"), 1);
     link(n3.node(), &nodes.id, 30).await;
 }
+
+/// The old leader's checkpoint has a write that the new leader lacks: its
+/// files stay as a quarantined copy, and the replica starts from a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_leader_whose_checkpoint_is_too_new_keeps_its_files() {
+    let mut nodes = replicated(ReplicaAck::Leader).await;
+    nodes.n2.crash().await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    let path = format!("/v1/graphs/{}/snapshots", nodes.id);
+    let taken = send(nodes.n1.node(), "POST", &path, None, None).await;
+    assert!(taken.status.is_success(), "{:?}", taken.body);
+    let (_, epoch) = set_and_epoch(&nodes).await;
+    nodes.n1.crash().await;
+    nodes.n2.restart().await;
+    let mut consent = ask("n2", epoch);
+    consent["accept_data_loss"] = json!(true);
+    let promoted = async || promote(&nodes, nodes.n2.node(), consent.clone()).await.0 == OK;
+    eventually(promoted).await;
+    eventually(async || read(&nodes, nodes.n2.node(), 10).await == (OK, json!(true))).await;
+    link(nodes.n2.node(), &nodes.id, 30).await;
+
+    nodes.n1.restart().await;
+    nodes.members_are(&["n1", "n2"]).await;
+    let n1 = nodes.n1.node();
+    let copies = n1.cluster().copies();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].graph.graph_id, nodes.id);
+    assert_eq!(n1.cluster().telemetry().writes_lost(), 1);
+    knows_all(&nodes, nodes.n2.node(), "n1").await;
+    assert_eq!(kept(n1, ".returned"), 0);
+
+    // It stays there, also after a restart, and is in the way of a promotion
+    // until the operator deletes it.
+    nodes.n1.crash().await;
+    nodes.n1.restart().await;
+    nodes.members_are(&["n1", "n2"]).await;
+    assert_eq!(nodes.n1.node().cluster().copies().len(), 1);
+}

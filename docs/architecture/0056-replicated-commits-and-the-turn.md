@@ -336,6 +336,18 @@ Added on 2026-12-30 with step 6, the manual promotion:
 - **The recorded epoch.** The local catalog does not list a replica copy, so the
   next epoch is recorded in a file next to it. A node that crashes after the
   claim finds that file, and finishes the promotion when it starts.
+- **An old leader that returns** links the graph's files into a replica copy. The
+  graph stays in the local catalog, quarantined, until the new leader answers
+  that the logs agree or where they part. If the old leader's checkpoint is
+  after that point, the quarantined graph stays and the replica takes a new
+  copy.
+- **A replica ahead of the new leader** (ADR 0038 decision 7) stops at level
+  `in_sync`, as decided. At level `leader`, where a promotion may lose writes, it
+  keeps its files in a directory of their own and takes a new copy. After a
+  promotion that accepted data loss at `in_sync`, the catalog does not say so,
+  and such a replica stops too.
+- **Set-aside records** are in the log and the metrics, not yet in
+  `GET /v1/cluster/copies`, which ADR 0038 decision 7 asks for.
 
 ## Alternatives considered
 

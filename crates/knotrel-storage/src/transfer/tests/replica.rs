@@ -234,3 +234,28 @@ fn a_directory_without_a_mark_is_not_deleted() {
     );
     assert!(dir.0.join(WAL_DIR).exists());
 }
+
+/// The files of a graph that this node led, linked into a copy: it goes on
+/// from where it was, and the graph's own files stay.
+#[test]
+fn a_graph_becomes_the_copy_of_a_new_leader() {
+    let source = leader();
+    let (led, dir) = (TestDir::new(), TestDir::new());
+    let before = receive_from(&source, &led.0, 7);
+    catch_up(&source, &before);
+    drop(before);
+    let (wal, snapshots) = (led.0.join(WAL_DIR), led.0.join(SNAPSHOTS_DIR));
+    let take = |id: &str| ReplicaCopy::take_back(&dir.0, id, 9, &wal, &snapshots, copy_options());
+    assert_eq!(take("").err(), Some(TransferError::InvalidId));
+    let copy = take(GRAPH).unwrap();
+    assert_eq!((copy.copy_id(), copy.end()), (9, p(6)));
+    assert_eq!(agreed(&source, &copy), Some(p(6)));
+    assert_eq!(take(GRAPH).err(), Some(TransferError::AlreadyExists));
+
+    // What the new leader does not have goes, and the copy opens again.
+    copy.set_aside_after(p(3)).unwrap().unwrap();
+    drop(copy);
+    assert!(delete_replica_copy(&led.0).unwrap());
+    let copy = ReplicaCopy::open(&dir.0, GRAPH, copy_options()).unwrap();
+    assert_eq!(copy.unwrap().end(), p(3));
+}

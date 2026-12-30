@@ -1298,6 +1298,7 @@ pub fn knotrel_storage::transfer::ReplicaCopy::open(dir: impl core::convert::AsR
 pub fn knotrel_storage::transfer::ReplicaCopy::receive<R: alloc::io::read::Read>(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, copy_id: u128, epoch: u64, checkpoint: R, len: u64, options: knotrel_storage::transfer::CopyOptions) -> core::result::Result<Self, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::ReplicaCopy::receive_records<R: alloc::io::read::Read>(&self, reader: R, len: u64) -> core::result::Result<knotrel_storage::transfer::RecordChunk, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::ReplicaCopy::set_aside_after(&self, position: knotrel_storage::wal::CommitPosition) -> core::result::Result<core::option::Option<knotrel_storage::wal::SetAside>, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::ReplicaCopy::take_back(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, copy_id: u128, wal: impl core::convert::AsRef<std::path::Path>, snapshots: impl core::convert::AsRef<std::path::Path>, options: knotrel_storage::transfer::CopyOptions) -> core::result::Result<Self, knotrel_storage::transfer::TransferError>
 pub const knotrel_storage::transfer::SNAPSHOTS_DIR: &str = "snapshots"
 pub enum knotrel_storage::transfer::TransferError
 impl core::clone::Clone for knotrel_storage::transfer::TransferError
