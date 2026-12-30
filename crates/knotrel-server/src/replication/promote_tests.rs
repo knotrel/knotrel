@@ -93,8 +93,9 @@ async fn a_replica_takes_the_place_of_a_lost_leader() {
     );
     assert_eq!(now, epoch + 1);
     let copy = copy_of(&nodes);
-    eventually(async || !copy.exists()).await;
-    assert!(!copy.with_extension("promote").exists());
+    // The record goes last.
+    let record = copy.with_extension("promote");
+    eventually(async || !copy.exists() && !record.exists()).await;
     let telemetry = nodes.n2.node().cluster().telemetry();
     for event in [Kind::PromotionRequest, Kind::Promotion] {
         assert_eq!(telemetry.audit_events(event, Outcome::Applied), 1);
