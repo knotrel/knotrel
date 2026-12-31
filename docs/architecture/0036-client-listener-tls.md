@@ -8,9 +8,10 @@ approved the direction on 2026-12-17, choosing option A for Q7: gateway
 identity is refused on a TLS listener until #410. The maintainer gave final
 approval on 2026-12-29. Implemented for 1.9.0 in
 [#499](https://github.com/knotrel/knotrel/pull/499); where the text below
-says 1.8.0, the planned release at the time, read 1.9.0. The measurement of
-the TLS cost planned below is still to be done
-([#416](https://github.com/knotrel/knotrel/issues/416)).
+says 1.8.0, the planned release at the time, read 1.9.0. The TLS cost
+planned below was measured on 2026-12-31
+([report](https://github.com/knotrel/knotrel-benchmarks/blob/main/results/v1.9.0-client-tls/REPORT.md),
+[#416](https://github.com/knotrel/knotrel/issues/416)).
 
 It amends [ADR 0017](0017-authentication-and-trust-boundary.md) decision 4;
 the amendment is noted in that file. Decision 3 is amended by
