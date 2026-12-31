@@ -444,6 +444,13 @@ pub(crate) async fn promote(
              node {this}"
         ));
     }
+    if !cluster.is_listening_internally() {
+        return refused(format!(
+            "the internal listener of node {this} is not open, so no replica could follow the \
+             graph here: free the address of KNOTREL_CLUSTER_INTERNAL_LISTEN (see this node's \
+             log), or promote another replica; nothing was changed"
+        ));
+    }
     let graph = GraphId::new(id.as_str()).expect("a graph identifier of this server");
     let accept_data_loss = body.accept_data_loss;
     let event = |kind, epoch| Event::new(kind, &cluster).graph(&graph).epoch(epoch);

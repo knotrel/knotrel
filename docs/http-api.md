@@ -2423,6 +2423,7 @@ node serves its graphs: 200 `{"status":"ready","reasons":[]}` only when
 | `claiming` | Since it started, the node has not finished completing or aborting its moves and claiming its graphs again. |
 | `cutover_stuck` | A move from this node is in a write cutover that outlasted `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`, or whose outcome is not known yet, so the graph's writes keep getting 503 `graph_moving`. |
 | `excluded` | Only on [control-plane layout 2](cluster-deployment.md#control-plane-layout-2): the operator excluded this node (etcd revoked its write role). It serves and writes nothing, `/ready` answers 503 `unavailable`, and it stays so until it is restarted after being admitted again. |
+| `internal_listener` | New in 1.9. The node's internal listener (`KNOTREL_CLUSTER_INTERNAL_LISTEN`) is not open, usually because another process has its address; the node logs why and tries again every 5 seconds. The node still serves its graphs without replicas, but other nodes can neither copy its graphs nor follow them as replicas. |
 
 Otherwise it answers 503. `status` is then the state `/ready` reports when
 `/ready` is not ready (`draining`, for example), and otherwise the first
@@ -3752,7 +3753,9 @@ curl -X POST http://n2.example:8080/v1/cluster/graphs/g_0b9f3c52-7a41-4e8d-9c6f-
   delete that directory once you do not need it. At `in_sync` it stops and keeps
   its files; to start it again, turn replication off and on, which deletes them.
 - **Refusals** answer 409 `promotion_refused`, or `promotion_not_assigned`
-  without the operator's assignment, and change nothing.
+  without the operator's assignment, and change nothing. One reason is that this
+  node's [internal listener is not open](#cluster-readiness-cluster-mode-experimental):
+  no replica could follow the graph there.
 
 ### Conditional requests (`ETag` and `If-Match`)
 

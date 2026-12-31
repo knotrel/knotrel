@@ -934,8 +934,9 @@ Restart one node at a time:
    `no_lease` until it has joined (after a crash, until the old lease has
    expired), `claiming` while it completes its moves and claims its graphs,
    `etcd_unreachable` while it cannot reach etcd, `cutover_stuck` while a
-   move from it is stuck in its write cutover, and `excluded` once the
-   operator excluded it from [layout 2](#control-plane-layout-2).
+   move from it is stuck in its write cutover, `excluded` once the
+   operator excluded it from [layout 2](#control-plane-layout-2), and
+   `internal_listener` while it cannot open its internal listener.
 
    ```sh
    until curl -fsS http://n1.example:8080/ready/cluster; do sleep 1; done
