@@ -86,7 +86,9 @@ pub(crate) struct Leading {
 /// A claimed graph that waits to be led ([`super::members`]).
 #[derive(Debug, Default, Clone, Copy)]
 struct Claimed {
-    /// `None` while the claim is on its way.
+    /// Whether another claim is on its way, or was: a refusal is not noted.
+    coming: bool,
+    /// The last claim that this node got and does not lead yet.
     epoch: Option<Epoch>,
     /// Whether leading it failed.
     failed: bool,
@@ -97,10 +99,11 @@ struct Claimed {
 
 impl Leading {
     /// Withholds `graph`, which has replicas, before this node claims it:
-    /// it answers nothing until it is led in the new epoch.
+    /// it answers nothing until it is led in the new epoch. A claim that this
+    /// node has already stays: this one may be refused because of it.
     pub(crate) fn withhold(&self, graph: &GraphId, handle: &GraphHandle<GraphState>) {
         let mut claims = self.claims.lock();
-        claims.insert(graph.clone(), Claimed::default());
+        claims.entry(graph.clone()).or_default().coming = true;
         handle.withhold(true);
     }
 
@@ -113,6 +116,7 @@ impl Leading {
         known: Option<CommitPosition>,
     ) {
         let claimed = Claimed {
+            coming: false,
             epoch: Some(epoch),
             failed: false,
             known,
@@ -152,8 +156,12 @@ impl Leading {
     /// Notes that nothing is left to do for the claim of `epoch`.
     pub(super) fn settled(&self, graph: &GraphId, epoch: Epoch) {
         let mut claims = self.claims.lock();
-        if claims.get(graph).is_some_and(|c| c.epoch == Some(epoch)) {
-            claims.remove(graph);
+        if let Some(claimed) = claims.get_mut(graph).filter(|c| c.epoch == Some(epoch)) {
+            if claimed.coming {
+                claimed.epoch = None;
+            } else {
+                claims.remove(graph);
+            }
         }
     }
 
@@ -167,11 +175,28 @@ impl Leading {
 
     /// Serves `graph` if its whole log is committed, unless a later claim is
     /// on its way.
-    pub(super) fn serve(&self, graph: &GraphId, led: &Led) {
-        let claims = self.claims.lock();
+    ///
+    /// While this node holds the claim that `led` commits under, with a valid
+    /// lease, the control plane refuses any other claim: one on its way does
+    /// not count then. It cannot be granted later either: it is asked for
+    /// under the lease that was valid before [`Self::withhold`], so it ends
+    /// with the claim of `led`, and a claim under the next lease withholds the
+    /// graph again.
+    pub(super) fn serve(&self, cluster: &ClusterNode, graph: &GraphId, led: &Led) {
+        let mut claims = self.claims.lock();
+        let epoch = Some(led.commits.epoch());
+        if let Some(claimed) = claims.get_mut(graph)
+            && claimed.coming
+            && leads(cluster, led)
+        {
+            claimed.coming = false;
+            if claimed.epoch.is_none() {
+                claims.remove(graph);
+            }
+        }
         let later = claims
             .get(graph)
-            .is_some_and(|claimed| claimed.epoch != Some(led.commits.epoch()));
+            .is_some_and(|claimed| claimed.coming || claimed.epoch != epoch);
         if !later && !led.commits.has_ended() && !led.commits.in_doubt() {
             led.handle.withhold(false);
         }
