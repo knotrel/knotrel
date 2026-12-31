@@ -232,6 +232,15 @@ impl Fs for FaultFs {
         Ok((Box::new(reader), len))
     }
 
+    fn open_at(&self, path: &Path, offset: u64) -> io::Result<Box<dyn Read + Send>> {
+        self.check(Op::Open)?;
+        let inner = RealFs.open_at(path, offset)?;
+        Ok(Box::new(FaultReader {
+            inner,
+            fs: self.clone(),
+        }))
+    }
+
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.check(Op::Rename)?;
         RealFs.rename(from, to)

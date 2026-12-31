@@ -38,6 +38,8 @@ const SEGMENT_SUFFIX: &str = ".knrw";
 const TEMP_SUFFIX: &str = ".tmp";
 /// Digits of the zero-padded base position in a file name.
 const POSITION_DIGITS: usize = 20;
+/// Bytes of records between two marks of a segment ([`Segment::marks`]).
+const MARK_EVERY: u64 = 64 * 1024;
 /// Why a position inside a record is refused.
 const RECORD_AT: &str = "no record ends at the position";
 
@@ -82,7 +84,7 @@ pub struct RecoveryReport {
 }
 
 /// One segment as the store tracks it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Segment {
     base: CommitPosition,
     /// After the last appended record.
@@ -95,11 +97,19 @@ struct Segment {
     /// Bytes synced.
     durable_size: u64,
     durable_records: u64,
+    /// Whether the segment is of version 2, whose records carry epochs.
+    epochs: bool,
+    /// Where records end in the file, about one for every [`MARK_EVERY`]
+    /// bytes, in order: a position and its offset. A read starts at the last
+    /// one it can, so its cost does not depend on what the segment holds
+    /// before: a replica reads after every few writes.
+    marks: Vec<(CommitPosition, u64)>,
 }
 
 impl Segment {
-    /// A durable segment with a header of `size` bytes and no record.
-    fn empty(base: CommitPosition, size: u64) -> Self {
+    /// A durable segment with a header of `size` bytes and no record;
+    /// `epochs` if it is of version 2.
+    fn empty(base: CommitPosition, size: u64, epochs: bool) -> Self {
         Self {
             base,
             end: base,
@@ -108,6 +118,8 @@ impl Segment {
             durable_end: base,
             durable_size: size,
             durable_records: 0,
+            epochs,
+            marks: vec![(base, size)],
         }
     }
 
@@ -116,6 +128,21 @@ impl Segment {
         self.end = end;
         self.records += 1;
         self.size = size;
+        if self
+            .marks
+            .last()
+            .is_none_or(|&(_, at)| size - at >= MARK_EVERY)
+        {
+            self.marks.push((end, size));
+        }
+    }
+
+    /// The offset from which a read of what is after `position` starts: that
+    /// of the last mark at or before it, or of the first record.
+    /// `O(log marks)`.
+    fn offset_before(&self, position: CommitPosition) -> u64 {
+        let after = self.marks.partition_point(|&(end, _)| end <= position);
+        self.marks[after.saturating_sub(1)].1
     }
 
     fn durable_info(&self, active: bool) -> SegmentInfo {
@@ -217,8 +244,10 @@ impl State {
 ///   directory sync, so an interruption at any point leaves a contiguous
 ///   log.
 /// - **Reading** ([`read_from`](LogStore::read_from)) happens outside the
-///   store's lock, up to the durable size of each segment at the call. Place
-///   a [truncation hold](LogStore::place_hold) first if segments may be
+///   store's lock, up to the durable size of each segment at the call. It
+///   starts at most 64 KiB, or one record, before the position asked for: what
+///   the log holds before is not read or checked again. Place a
+///   [truncation hold](LogStore::place_hold) first if segments may be
 ///   removed meanwhile.
 /// - **Durability assumptions**: as for [`LocalStore`](crate::LocalStore);
 ///   on Windows the directory entry is not flushed explicitly.
@@ -349,7 +378,7 @@ fn scan(
         } else if base_epoch != epochs.last_epoch() {
             return Err(corrupt(0, CorruptKind::InvalidValue));
         }
-        let mut segment = Segment::empty(base, reader.position());
+        let mut segment = Segment::empty(base, reader.position(), reader.base_epoch().is_some());
         loop {
             match reader.next(max_body)? {
                 Next::End => break,
@@ -702,7 +731,7 @@ impl LocalLogStore {
             .fs
             .open_append(&target)
             .map_err(|e| WalError::io(IoOp::Open, &e))?;
-        *state.last_mut() = Segment::empty(base, header.len() as u64);
+        *state.last_mut() = Segment::empty(base, header.len() as u64, epoch.is_some());
         state.active = Some(file);
         Ok(())
     }
@@ -724,7 +753,10 @@ impl LocalLogStore {
             .fs
             .open_append(&target)
             .map_err(|e| WalError::io(IoOp::Open, &e))?;
-        Ok((Segment::empty(base, header.len() as u64), file))
+        Ok((
+            Segment::empty(base, header.len() as u64, epoch.is_some()),
+            file,
+        ))
     }
 
     /// Syncs the active segment. An error fails the store: a failed sync is
@@ -873,7 +905,8 @@ impl LogStore for LocalLogStore {
         position: CommitPosition,
         visit: &mut dyn FnMut(LogRecord) -> Result<(), WalError>,
     ) -> Result<CommitPosition, WalError> {
-        let segments: Vec<Segment> = {
+        // Base, durable size, epochs, and where to start, of each segment.
+        let segments: Vec<(CommitPosition, u64, bool, u64)> = {
             let state = self.lock_state();
             state.check_usable()?;
             let durable = state.last().durable_end;
@@ -888,19 +921,20 @@ impl LogStore for LocalLogStore {
                 .segments
                 .iter()
                 .filter(|segment| segment.durable_end > position)
-                .copied()
+                .map(|segment| {
+                    let start = segment.offset_before(position);
+                    (segment.base, segment.durable_size, segment.epochs, start)
+                })
                 .collect()
         };
         let max_body = u64::from(self.options.max_record_bytes);
         let mut last = position;
-        for segment in segments {
-            let path = self.dir.join(segment_name(segment.base));
-            let (reader, _) = self
+        for (base, size, epochs, start) in segments {
+            let reader = self
                 .fs
-                .open(&path)
+                .open_at(&self.dir.join(segment_name(base)), start)
                 .map_err(|e| WalError::io(IoOp::Open, &e))?;
-            let mut reader = SegmentReader::new(reader, segment.durable_size, segment.base);
-            reader.header(&self.graph_id)?;
+            let mut reader = SegmentReader::resume(reader, start, size, base, epochs);
             loop {
                 match reader.next(max_body)? {
                     Next::End => break,
@@ -914,7 +948,7 @@ impl LogStore for LocalLogStore {
                     // store: a damaged frame is corruption since.
                     Next::Torn { offset, kind } => {
                         return Err(WalError::Corrupt {
-                            segment: segment.base,
+                            segment: base,
                             offset,
                             kind,
                         });

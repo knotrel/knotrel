@@ -28,6 +28,12 @@ pub(crate) trait Fs: Send + Sync + UnwindSafe + RefUnwindSafe + fmt::Debug {
     fn open_append(&self, path: &Path) -> io::Result<Box<dyn WriteFile>>;
     /// Opens a file for reading and returns it with its length.
     fn open(&self, path: &Path) -> io::Result<(Box<dyn Read + Send>, u64)>;
+    /// Opens a file for reading from byte `offset`, which it holds.
+    fn open_at(&self, path: &Path, offset: u64) -> io::Result<Box<dyn Read + Send>> {
+        let (mut reader, _) = self.open(path)?;
+        io::copy(&mut (&mut reader).take(offset), &mut io::sink())?;
+        Ok(reader)
+    }
     /// Renames `from` to `to`.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// Flushes the directory's entries to stable storage.
@@ -101,6 +107,12 @@ impl Fs for RealFs {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         Ok((Box::new(BufReader::with_capacity(READ_BUFFER, file)), len))
+    }
+
+    fn open_at(&self, path: &Path, offset: u64) -> io::Result<Box<dyn Read + Send>> {
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(Box::new(BufReader::with_capacity(READ_BUFFER, file)))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {

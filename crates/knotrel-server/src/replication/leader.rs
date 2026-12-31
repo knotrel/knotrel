@@ -281,14 +281,22 @@ impl Leader {
 
     /// Starts adding `node` to the set. The leader waits for it from now on.
     ///
+    /// The node must hold everything committed. At level `leader` everything
+    /// synced is committed at once, so under constant writes no replica ever
+    /// holds it all; and no commit counts on a member. There it is enough
+    /// that the node has confirmed something, and the caller judges whether
+    /// it keeps up.
+    ///
     /// # Errors
     ///
     /// See [`ChangeRefused`].
     pub(super) fn add(&mut self, node: &ClusterNodeId) -> Result<Change, ChangeRefused> {
-        if self.change.is_none()
-            && !self.set.members.contains(node)
-            && self.confirmed(node) < Some(self.commit.unwrap_or(self.synced))
-        {
+        let confirmed = self.confirmed(node);
+        let behind = match self.level {
+            AckLevel::Leader => confirmed.is_none(),
+            AckLevel::InSync { .. } => confirmed < Some(self.commit.unwrap_or(self.synced)),
+        };
+        if self.change.is_none() && !self.set.members.contains(node) && behind {
             return Err(ChangeRefused::Behind);
         }
         self.start_change(node, true)
