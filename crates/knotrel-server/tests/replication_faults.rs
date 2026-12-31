@@ -21,6 +21,7 @@ mod checker;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -232,6 +233,37 @@ fn server() -> Command {
         command.env("LLVM_PROFILE_FILE", value);
     }
     command
+}
+
+/// The ports of the nodes: below those that Linux and macOS give to outgoing
+/// connections and to listeners on port 0. A port from there may be taken
+/// again before its node listens on it; a node goes on without its internal
+/// listener, so that only its replicas notice, once it leads.
+const PORTS: Range<u16> = 10_240..20_000;
+
+/// An address for a node, free now and not given before by this process, until
+/// all of [`PORTS`] are used.
+fn own_address() -> SocketAddr {
+    static GIVEN: AtomicU32 = AtomicU32::new(0);
+    let count = u32::from(PORTS.end - PORTS.start);
+    // Test processes that run at the same time start at different ports.
+    let first = std::process::id().wrapping_mul(997) % count;
+    for _ in 0..count {
+        let next = GIVEN.fetch_add(1, Ordering::SeqCst) % count;
+        let offset = u16::try_from((first + next) % count).unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], PORTS.start + offset));
+        if TcpListener::bind(address).is_ok() {
+            return address;
+        }
+    }
+    panic!("no free port in {PORTS:?}");
+}
+
+#[test]
+fn the_nodes_have_ports_of_their_own() {
+    let given: BTreeSet<_> = (0..600).map(|_| own_address().port()).collect();
+    assert_eq!(given.len(), 600);
+    assert!(given.iter().all(|port| PORTS.contains(port)));
 }
 
 struct Node {
@@ -455,6 +487,11 @@ impl Cluster {
                 node.ask("GET", "/ready", &Value::Null)
                     .filter(|(status, _)| *status == 200)
             });
+            until("the other nodes can reach a node", || {
+                let log = std::fs::read_to_string(&node.log).ok()?;
+                log.contains("internal listener for migrations")
+                    .then_some(())
+            });
         }
         let first = &cluster.nodes[0];
         cluster.graph = until("the graph is created", || {
@@ -531,11 +568,7 @@ impl Cluster {
         let args = ["provision", name, "--password-file", &file, "--public-key"];
         self.operator(&[&args[..], &[public]].concat()).unwrap();
 
-        let free = || {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap()
-        };
-        let (http, internal) = (free(), free());
+        let (http, internal) = (own_address(), own_address());
         let peers = Link::to(internal);
         let etcd: Vec<_> = self.etcd.endpoints.iter().map(|to| Link::to(*to)).collect();
         let endpoints: Vec<_> = etcd
@@ -603,14 +636,21 @@ impl Cluster {
 
     /// Makes node `to` the owner, as an operator does once the owner is lost.
     fn promote(&self, to: usize) {
-        let answer = self.promote_with(to, &["--yes"], false);
-        assert_eq!(answer["data_loss_possible"], false);
+        self.promote_with(to, &["--yes"], false);
     }
 
-    fn promote_with(&self, to: usize, consent: &[&str], accept_data_loss: bool) -> Value {
+    fn promote_with(&self, to: usize, consent: &[&str], accept_data_loss: bool) {
         let name = self.nodes[to].name.clone();
         let mut refusals = BTreeSet::new();
-        let answer = until("a promotion", || {
+        let mut asked = None;
+        until("a promotion", || {
+            // A request without an answer may have done it.
+            if let Some(epoch) = asked
+                && is_promoted(&self.seen(to)?, &name, epoch)
+            {
+                eprintln!("promote {name}: done by a request without an answer");
+                return Some(());
+            }
             let assigned = [&["assign-promotion", &self.graph, &name], consent].concat();
             let assigned = self.operator(&assigned);
             if let Err(reason) = assigned {
@@ -619,6 +659,7 @@ impl Cluster {
                 return None;
             }
             let epoch = self.seen(to)?["epoch"].clone();
+            asked = epoch.as_str()?.parse().ok();
             let body = json!({
                 "node": name,
                 "expected_epoch": epoch,
@@ -626,10 +667,9 @@ impl Cluster {
             });
             let (status, body) = self.nodes[to].ask("POST", &self.admin("/promote"), &body)?;
             eprintln!("promote {name}: {status} {body}");
-            (status == 200).then_some(body)
+            (status == 200).then(|| assert_eq!(body["data_loss_possible"], accept_data_loss))
         });
         eprintln!("refused before: {refusals:?}");
-        answer
     }
 
     /// Asks for a switchover from node `from` to node `to`.
@@ -655,10 +695,15 @@ impl Drop for Cluster {
         if std::thread::panicking() {
             for node in &self.nodes {
                 let log = std::fs::read_to_string(&node.log).unwrap_or_default();
-                let lines: Vec<_> = log.lines().collect();
+                // Thousands of requests that are tried again would hide the rest.
+                let (requests, others): (Vec<_>, Vec<_>) = log
+                    .lines()
+                    .partition(|line| line.contains("handled request"));
                 eprintln!("## the end of the log of {}", node.name);
-                for line in &lines[lines.len().saturating_sub(60)..] {
-                    eprintln!("{line}");
+                for (lines, last) in [(others, 200), (requests, 10)] {
+                    for line in &lines[lines.len().saturating_sub(last)..] {
+                        eprintln!("{line}");
+                    }
                 }
             }
         }
@@ -893,6 +938,25 @@ fn check(name: &str, replicas: u32, schedule: impl Fn(&mut Cluster, u64)) {
                 .filter(|whole| *whole)
         });
     });
+}
+
+/// Whether the graph, `seen` now, went to node `name` after `epoch`, when it
+/// had another owner.
+fn is_promoted(seen: &Value, name: &str, epoch: u64) -> bool {
+    let now = seen["epoch"].as_str().and_then(|now| now.parse().ok());
+    seen["owner"] == name && now.is_some_and(|now: u64| now > epoch)
+}
+
+#[test]
+fn a_promotion_without_an_answer_is_read_from_the_graph() {
+    let seen = |owner: &str, epoch: &str| json!({"owner": owner, "epoch": epoch});
+    assert!(is_promoted(&seen("n2", "2"), "n2", 1));
+    assert!(!is_promoted(&seen("n1", "1"), "n2", 1), "not yet");
+    assert!(!is_promoted(&seen("n3", "2"), "n2", 1), "another node");
+    assert!(
+        is_promoted(&seen("n2", "3"), "n2", 1),
+        "claimed again since"
+    );
 }
 
 /// Whether node `on` owns the graph with `members` copies in sync; `None` if
@@ -1136,11 +1200,10 @@ fn lose_writes_at_level_leader(mut cluster: Cluster) {
     (KEPT..KEPT + LOST).for_each(|key| write(&cluster, key));
     cluster.nodes[0].kill();
 
-    let answer = cluster.promote_with(to, &["--accept-data-loss", "--yes"], true);
+    cluster.promote_with(to, &["--accept-data-loss", "--yes"], true);
     // Not before: the answer that the link holds has the first of these
     // writes, and the replica would still take it.
     cluster.nodes[0].peers.cut(false);
-    assert_eq!(answer["data_loss_possible"], true);
     let queries: Vec<_> = (0..WRITES)
         .map(|key| {
             let (source, target) = ((2 * key).to_string(), (2 * key + 1).to_string());
