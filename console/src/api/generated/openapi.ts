@@ -1633,6 +1633,10 @@ export interface paths {
      *     Only `durable` graphs and `external`/`snapshot` graphs move (`movable`). The destination
      *     checks its memory budget when it takes the graph over.
      *
+     *     If the destination's registration changes while the request is being recorded, the server
+     *     reads the cluster again and repeats the request, at most three attempts in all. It never
+     *     repeats one whose outcome is unknown.
+     *
      *     New in 1.9: a replicated graph moves only to a node whose replica of it is in sync. Nothing
      *     is copied, and the old owner keeps a replica.
      */

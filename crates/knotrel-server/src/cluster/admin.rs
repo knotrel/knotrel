@@ -21,6 +21,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -28,9 +29,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use knotrel_cluster::{
-    CatalogEntry, Claim, ClusterNodeId, Conflict, ControlPlaneError, Drain, GraphState,
-    MigrationRecord, MoveRequest, MoveRequestState, NewMoveRequest, ReplicaAck, ReplicaSet,
-    ReservationRequest,
+    CatalogEntry, Claim, ClusterNodeId, Conflict, ControlPlaneError, Drain, Epoch, GraphId,
+    GraphState, MigrationRecord, MoveRequest, MoveRequestState, NewMoveRequest, ReplicaAck,
+    ReplicaSet, ReservationRequest,
 };
 use knotrel_storage::wal::CommitPosition;
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,8 @@ use crate::service::Service;
 const DEFAULT_LIMIT: usize = 100;
 /// Largest page size of `GET /v1/cluster/graphs`.
 const MAX_LIMIT: usize = 1000;
+/// Most times one request for a move is sent to the control plane.
+const MOVE_ATTEMPTS: usize = 3;
 
 /// The administration routes of `cluster`, to merge into the client router
 /// before its layers, so that they share its authentication, timeout and
@@ -614,6 +617,9 @@ fn refused(message: &str) -> Response {
     )
 }
 
+/// Why a move is refused that was decided on what is no longer so.
+const CHANGED: &str = "the cluster changed meanwhile; read it again and retry";
+
 /// The answer to a failed move request or withdrawal.
 fn move_failure(error: &ControlPlaneError) -> Response {
     let refusal = match error {
@@ -630,7 +636,7 @@ fn move_failure(error: &ControlPlaneError) -> Response {
             Conflict::NodeDraining => "the destination is being drained",
             Conflict::CapacityExceeded { .. } => "the destination has no room for the graph",
             Conflict::MoveRequestNotFound => "no move of the graph is requested",
-            _ => "the cluster changed meanwhile; read it again and retry",
+            _ => CHANGED,
         },
         ControlPlaneError::Invalid(_) => "the graph is on the destination already",
         error if !error.may_have_applied() => return unavailable(error),
@@ -647,11 +653,18 @@ fn move_failure(error: &ControlPlaneError) -> Response {
 /// `POST /v1/cluster/graphs/{graph_id}/move`: records a request to move the
 /// graph to `destination`, with room for it reserved there (by the
 /// destination's advertised capacity); the destination carries it out.
+///
+/// A node renews its registration whenever the capacity it advertises
+/// changes. If the destination does so between the reading and the
+/// reservation, the control plane refuses the request and records nothing;
+/// it is then sent again on what a new reading shows ([`send_again`]).
 async fn request_move(
     Extension(cluster): Extension<ClusterNode>,
+    Extension(resources): Extension<Arc<Graphs>>,
     Path(id): Path<String>,
     body: Result<Json<MoveBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let began = Instant::now();
     let Some(id) = crate::graphs::graph_id(&id) else {
         return crate::graphs::not_found();
     };
@@ -663,6 +676,86 @@ async fn request_move(
     };
     let graph = super::cluster_graph(&id);
     let plane = cluster.plane();
+    let mut first_owner = None;
+    let mut attempt = 1;
+    let requested = loop {
+        let (owner, request) = match new_move(&cluster, &graph, &destination).await {
+            Ok(new) => new,
+            Err(response) => return *response,
+        };
+        // The request was for the graph as its owner held it then.
+        if *first_owner.get_or_insert_with(|| owner.clone()) != owner {
+            break Err(ControlPlaneError::Conflict(Conflict::RevisionMismatch {
+                current: None,
+            }));
+        }
+        let requested = plane.request_move(request).await;
+        if let Err(error) = &requested {
+            cluster.telemetry().reservation_refused(error);
+            if send_again(error, attempt, began.elapsed(), resources.request_timeout()) {
+                tracing::info!(
+                    graph_id = id.as_str(),
+                    %destination,
+                    attempt,
+                    "the destination registered again meanwhile; requesting the move again"
+                );
+                attempt += 1;
+                continue;
+            }
+        }
+        break requested;
+    };
+    let event = super::audit::Event::new(super::audit::Kind::MoveRequest, &cluster).graph(&id);
+    match &requested {
+        Ok(request) => event.revision(request.revision).applied(&format!(
+            "move to node {} requested",
+            request.value.destination
+        )),
+        Err(error) => event.failed(error),
+    }
+    match requested {
+        Ok(request) => {
+            let mut response = fresh(MoveRequestView::from(request.value));
+            *response.status_mut() = StatusCode::ACCEPTED;
+            response
+        }
+        // Layout 2: the graph's owner alone requests its move.
+        Err(ControlPlaneError::Conflict(Conflict::NotOwner { owner })) => {
+            super::wrong_node(&owner, "request this graph's move (its owner)")
+        }
+        Err(error) => move_failure(&error),
+    }
+}
+
+/// Whether a move request that failed with `error` is sent again, after
+/// `attempt` attempts that took `elapsed` of a request's time `limit`.
+///
+/// Only after a refusal because the destination's registration changed: that
+/// one proves that no move was recorded. An unknown outcome never is, since
+/// the request may stand. The second half of the time is for the attempt under
+/// way: a request that reached its limit would have an unknown outcome.
+fn send_again(
+    error: &ControlPlaneError,
+    attempt: usize,
+    elapsed: Duration,
+    limit: Duration,
+) -> bool {
+    matches!(
+        error,
+        ControlPlaneError::Conflict(Conflict::RevisionMismatch { .. })
+    ) && attempt < MOVE_ATTEMPTS
+        && elapsed < limit / 2
+}
+
+/// The request to move `graph` to `destination` by what the control plane
+/// shows now, with the graph's owner and its epoch; or the answer that
+/// refuses it.
+async fn new_move(
+    cluster: &ClusterNode,
+    graph: &GraphId,
+    destination: &ClusterNodeId,
+) -> Result<((ClusterNodeId, Epoch), NewMoveRequest), Box<Response>> {
+    let plane = cluster.plane();
     let read = async {
         let entry = plane.graph(graph.clone()).await?;
         let registration = plane.node(destination.clone()).await?;
@@ -672,18 +765,15 @@ async fn request_move(
         };
         Ok::<_, ControlPlaneError>((entry, registration, owner))
     };
-    let (entry, registration, owner) = match read.await {
-        Ok(read) => read,
-        Err(error) => return unavailable(&error),
-    };
+    let (entry, registration, owner) = read.await.map_err(|error| unavailable(&error))?;
     let Some(entry) = entry else {
-        return crate::graphs::not_found();
+        return Err(crate::graphs::not_found().into());
     };
     if !movable(&entry.value) {
-        return refused("only durable and external/snapshot graphs move");
+        return Err(refused("only durable and external/snapshot graphs move").into());
     }
     let Some(registration) = registration else {
-        return refused("the destination is not registered");
+        return Err(refused("the destination is not registered").into());
     };
     // A move needs the same internal TLS setting on both nodes (ADR 0034
     // decision 4); an unregistered owner is the destination's to refuse.
@@ -700,14 +790,14 @@ async fn request_move(
         )
     });
     if let Some(reason) = mixed {
-        return refused(&reason);
+        return Err(refused(&reason).into());
     }
     let Some(capacity) = Capacity::decode(&registration.value.advertised) else {
-        return refused("the destination advertises no capacity this node reads");
+        return Err(refused("the destination advertises no capacity this node reads").into());
     };
     let request = NewMoveRequest {
-        graph,
-        destination,
+        graph: graph.clone(),
+        destination: destination.clone(),
         // The graph's size is not in the catalog: the destination checks
         // its memory when it installs the graph.
         reservation: ReservationRequest {
@@ -717,30 +807,7 @@ async fn request_move(
         },
         now_ms: super::placement::wall_clock_ms(),
     };
-    let requested = plane.request_move(request).await;
-    let event = super::audit::Event::new(super::audit::Kind::MoveRequest, &cluster).graph(&id);
-    match &requested {
-        Ok(request) => event.revision(request.revision).applied(&format!(
-            "move to node {} requested",
-            request.value.destination
-        )),
-        Err(error) => {
-            event.failed(error);
-            cluster.telemetry().reservation_refused(error);
-        }
-    }
-    match requested {
-        Ok(request) => {
-            let mut response = fresh(MoveRequestView::from(request.value));
-            *response.status_mut() = StatusCode::ACCEPTED;
-            response
-        }
-        // Layout 2: the graph's owner alone requests its move.
-        Err(ControlPlaneError::Conflict(Conflict::NotOwner { owner })) => {
-            super::wrong_node(&owner, "request this graph's move (its owner)")
-        }
-        Err(error) => move_failure(&error),
-    }
+    Ok(((entry.value.owner, entry.value.epoch), request))
 }
 
 /// `DELETE /v1/cluster/graphs/{graph_id}/move`: withdraws the graph's move
