@@ -3,7 +3,7 @@
 
 use super::plan_tests::{Gate, Running, gated, queue, send, until};
 use super::*;
-use crate::replication::commit::Commits;
+use crate::replication::commit::{Behind, Commits};
 
 struct Replicated {
     service: Service,
@@ -117,12 +117,17 @@ async fn a_blocked_commit_refuses_writes_serves_reads_and_ends_with_a_member() {
         assert!(is_connected(&graph.service, 1, 2).await);
         assert!(!is_connected(&graph.service, 1, 3).await);
         assert!(!write.is_finished());
+        let (behind, blocked) = graph.commits.behind_for_test("n2");
+        assert!(blocked && behind.time > Duration::ZERO);
 
         graph.confirm("n3", 2);
+        let (behind, _) = graph.commits.behind_for_test("n3");
+        assert_eq!(behind, Behind::default(), "it lacks nothing");
         graph.commits.add_for_test("n3");
         assert!(!write.is_finished(), "etcd has not confirmed n3");
         graph.commits.observe_for_test(3, &["n1", "n3"]);
         done(write).await;
+        assert!(!graph.commits.behind_for_test("n3").1);
         assert!(is_connected(&graph.service, 1, 3).await);
         // The refused writes left nothing, and a retry finds its answer.
         let retry = send(&graph.service, (vec![link(2, 3)], Some("k".into())));
@@ -135,6 +140,22 @@ async fn a_blocked_commit_refuses_writes_serves_reads_and_ends_with_a_member() {
         assert!(is_connected(&graph.service, 1, 3).await);
         assert_eq!(graph.log.durable_position(), CommitPosition::new(2));
     }
+}
+
+/// The records count from what the replica confirmed, and the time from when it
+/// last had everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lag_of_a_replica_is_what_it_lacks() {
+    let graph = replicated(ENGINES[0], &["n1", "n2"]).await;
+    let lag = |node: &str| graph.commits.behind_for_test(node).0;
+    assert_eq!(lag("n2").records, 0, "not heard of yet");
+    graph.confirm("n2", 1);
+    assert_eq!(lag("n2"), Behind::default());
+    let pause = Duration::from_millis(20);
+    tokio::time::sleep(pause).await;
+    graph.commits.synced_for_test(4);
+    assert_eq!(lag("n2").records, 3);
+    assert!(lag("n2").time >= pause);
 }
 
 /// A batch with both a mutation and a query holds the lock until its commit:

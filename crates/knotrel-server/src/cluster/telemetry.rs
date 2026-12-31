@@ -808,7 +808,28 @@ impl CapacityCollector {
                 ConstGauge::new(signed(count)).encode(gauge.encode_family(&[(label, value)])?)?;
             }
         }
-        Ok(())
+        for (name, help, value) in [
+            (
+                "knotrel_cluster_replica_lag_records",
+                "Most records that a replica of a graph that this node leads lacks, as the replicas last confirmed; a replica not heard of since this node leads does not count",
+                led.furthest.records,
+            ),
+            (
+                "knotrel_cluster_blocked_commits",
+                "Graphs that this node leads with a write that is in its log and waits for its commit, with too few nodes in sync",
+                led.blocked,
+            ),
+        ] {
+            let gauge = encoder.encode_descriptor(name, help, None, MetricType::Gauge)?;
+            ConstGauge::new(signed(value)).encode(gauge)?;
+        }
+        let gauge = encoder.encode_descriptor(
+            "knotrel_cluster_replica_lag_seconds",
+            "Longest time since a replica that lacks records of a graph that this node leads last had all of them, or since this node leads; 0 when none lacks any",
+            None,
+            MetricType::Gauge,
+        )?;
+        ConstGauge::new(led.furthest.time.as_secs_f64()).encode(gauge)
     }
 }
 
