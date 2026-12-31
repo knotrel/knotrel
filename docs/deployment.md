@@ -459,6 +459,11 @@ KNOTREL_TLS_KEY_FILE=/etc/knotrel/tls/key.pem     # readable only by the server'
   the server. In cluster mode, `KNOTREL_CLUSTER_ADVERTISE_URL` becomes
   `https://` too. The health check built into the example image uses plain
   HTTP: replace it.
+- **Keep connections open** and use them for many requests. TLS adds little to
+  a request on an open connection, and much more to one that opens its own: in
+  [our measurement](https://github.com/knotrel/knotrel-benchmarks/blob/main/results/v1.9.0-client-tls/REPORT.md),
+  up to 0.05 ms and about 1 to 2 ms for a small request, on one machine and
+  without a real network.
 - **The reference PostgreSQL feeder cannot connect**, because it does not
   support TLS.
 - **The console** connects with `KNOTREL_CONSOLE_UPSTREAM=https://...`, but
