@@ -17,7 +17,10 @@
 //! - [`Cause::Excluded`]: on control-plane layout 2, the operator excluded
 //!   this node (its etcd write role was revoked, [ADR 0037] decision 9): it
 //!   serves nothing and never joins again until it is restarted after being
-//!   admitted again.
+//!   admitted again;
+//! - [`Cause::InternalListener`]: the internal listener is not open: no node
+//!   can copy a graph from this one, and no replica can follow a graph that it
+//!   owns ([`crate::migration::listener`]).
 //!
 //! The causes are a closed list today, but readers must treat any other
 //! value as not ready: later causes (such as the fail-closed path of
@@ -26,7 +29,7 @@
 //!
 //! # Cost
 //!
-//! Reading the causes takes the lease mutex, two atomics, and the write
+//! Reading the causes takes the lease mutex, three atomics, and the write
 //! gates' mutex, whose map holds only graphs with writes in flight or in a
 //! cutover: O(those graphs), never O(graphs on the node), and no control
 //! plane call. A probe never waits for etcd.
@@ -57,17 +60,20 @@ pub(crate) enum Cause {
     CutoverStuck,
     /// The operator excluded this node from control-plane layout 2.
     Excluded,
+    /// The internal listener is not open.
+    InternalListener,
 }
 
 impl Cause {
     /// Every cause, in reporting order.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::NoLease,
         Self::EtcdUnreachable,
         Self::Claiming,
         Self::CutoverStuck,
         Self::Excluded,
+        Self::InternalListener,
     ];
 
     /// The wire value.
@@ -78,6 +84,7 @@ impl Cause {
             Self::Claiming => "claiming",
             Self::CutoverStuck => "cutover_stuck",
             Self::Excluded => "excluded",
+            Self::InternalListener => "internal_listener",
         }
     }
 }
@@ -93,6 +100,9 @@ pub(crate) struct Signals {
     /// True until the recovery after the start has nothing left
     /// ([`crate::migration::recovery::Recovery::round`]).
     claiming: AtomicBool,
+    /// False from the start of the internal listener until it is open. True
+    /// in a node that starts none: only tests build one.
+    listening: AtomicBool,
 }
 
 impl Default for Signals {
@@ -100,6 +110,7 @@ impl Default for Signals {
         Self {
             reachable: AtomicBool::new(true),
             claiming: AtomicBool::new(true),
+            listening: AtomicBool::new(true),
         }
     }
 }
@@ -121,6 +132,16 @@ impl Signals {
         self.claiming.store(false, Ordering::Release);
     }
 
+    /// Records whether the internal listener is open.
+    pub(crate) fn listens(&self, open: bool) {
+        self.listening.store(open, Ordering::Release);
+    }
+
+    /// Whether the internal listener is open.
+    pub(crate) fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::Acquire)
+    }
+
     /// The causes that hold, given whether the node holds a valid lease,
     /// whether a cutover is stuck and whether the node is excluded, in
     /// reporting order.
@@ -139,6 +160,7 @@ impl Signals {
             (self.claiming.load(Ordering::Acquire), Cause::Claiming),
             (cutover_stuck, Cause::CutoverStuck),
             (excluded, Cause::Excluded),
+            (!self.is_listening(), Cause::InternalListener),
         ];
         held.into_iter()
             .filter_map(|(holds, cause)| holds.then_some(cause))
@@ -158,6 +180,7 @@ mod tests {
             [Cause::NoLease, Cause::Claiming, Cause::CutoverStuck]
         );
         signals.lease_step::<()>(&Err(ControlPlaneError::Unavailable("down".into())));
+        signals.listens(false);
         assert_eq!(signals.causes(false, true, true), Cause::ALL);
         assert_eq!(
             Cause::ALL.map(Cause::as_str),
@@ -166,7 +189,8 @@ mod tests {
                 "etcd_unreachable",
                 "claiming",
                 "cutover_stuck",
-                "excluded"
+                "excluded",
+                "internal_listener"
             ]
         );
         for cause in Cause::ALL {

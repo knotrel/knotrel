@@ -33,6 +33,10 @@ Amended on 2026-12-29 by
 [ADR 0056](0056-replicated-commits-and-the-turn.md): what a new leader may serve before its log is committed again
 (decisions 1 and 3).
 
+Note of 2026-12-31: a node whose internal listener is not open refuses a
+promotion before it changes anything, because no replica could follow the graph
+there (approved by the maintainer; #162).
+
 Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
 [ADR 0039](0039-replication-acknowledgement-levels.md) (RPO and RTO),
 [ADR 0040](0040-read-consistency-from-replicas.md) (reads),
