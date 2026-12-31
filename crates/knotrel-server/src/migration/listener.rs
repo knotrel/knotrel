@@ -356,8 +356,9 @@ pub(crate) fn router(
 /// Binds the internal listener and serves [`router`] on it, in cluster mode
 /// when the node runs background tasks inside a Tokio runtime: over plain
 /// HTTP, or over mutual TLS only ([`crate::internal::server`]). A failed
-/// bind is logged and retried every five seconds: moves from or to this
-/// node fail meanwhile, and nothing else is affected.
+/// bind is logged and retried every five seconds. Meanwhile moves from or to
+/// this node fail, the replicas of its graphs cannot follow it,
+/// `GET /ready/cluster` reports it, and no replica here can be promoted.
 pub(crate) fn start(service: &Service, exports: Arc<Exports>, config: &crate::ServerConfig) {
     let (Some(cluster), Some(settings)) = (service.cluster(), config.cluster()) else {
         return;
@@ -376,11 +377,20 @@ pub(crate) fn start(service: &Service, exports: Arc<Exports>, config: &crate::Se
         config.backup_share().cloned(),
         settings.backup_discovery(),
     );
+    cluster.listens_internally(false);
+    let node = cluster.downgrade();
+    let bound = async move {
+        let listener = bind(address).await;
+        if let Some(node) = node.upgrade() {
+            node.listens_internally(true);
+        }
+        listener
+    };
     // Serves until the runtime stops: accept errors are retried inside.
     if let Some(tls) = cluster.internal_tls().cloned() {
-        handle.spawn(async move { serve_tls(bind(address).await, app, tls).await });
+        handle.spawn(async move { serve_tls(bound.await, app, tls).await });
     } else {
-        handle.spawn(async move { axum::serve(bind(address).await, app).await });
+        handle.spawn(async move { axum::serve(bound.await, app).await });
     }
 }
 

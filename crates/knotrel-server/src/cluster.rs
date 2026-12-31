@@ -1212,6 +1212,17 @@ impl ClusterNode {
             .causes(self.has_valid_lease(), stuck, self.excluded())
     }
 
+    /// Records whether this node's internal listener is open.
+    pub(crate) fn listens_internally(&self, open: bool) {
+        self.inner.readiness.listens(open);
+    }
+
+    /// Whether other nodes can reach this node's internal listener, as far as
+    /// this node knows: it is open.
+    pub(crate) fn is_listening_internally(&self) -> bool {
+        self.inner.readiness.is_listening()
+    }
+
     /// Records that the recovery after the start has nothing left: its
     /// moves are resolved and its graphs claimed again or set aside.
     pub(crate) fn claims_settled(&self) {

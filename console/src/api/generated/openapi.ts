@@ -2711,6 +2711,8 @@ export interface components {
        *     - `excluded` (new in 1.8, only on control-plane layout 2): the operator excluded
        *       this node (etcd revoked its write role); it serves and writes nothing until it
        *       is restarted after being admitted again, and `/ready` answers 503.
+       *     - `internal_listener` (new in 1.9): the node's internal listener is not open, so other
+       *       nodes can neither copy its graphs nor follow them as replicas.
        */
       reasons: string[];
     };
@@ -3957,9 +3959,10 @@ export interface operations {
        * @description The node does not serve its graphs now. `status` is the state `/ready` reports when
        *     `/ready` is not ready, and otherwise the first cluster reason. `reasons` lists every
        *     cluster reason that holds, in order: `no_lease`, `etcd_unreachable`, `claiming`,
-       *     `cutover_stuck`, `excluded` (new in 1.8). Treat any other value as not ready: reasons
-       *     may be added. A node stopped because etcd authentication was turned off unexpectedly,
-       *     or excluded from control-plane layout 2, answers `unavailable`, as `/ready` does.
+       *     `cutover_stuck`, `excluded` (new in 1.8), `internal_listener` (new in 1.9). Treat any
+       *     other value as not ready: reasons may be added. A node stopped because etcd
+       *     authentication was turned off unexpectedly, or excluded from control-plane layout 2,
+       *     answers `unavailable`, as `/ready` does.
        */
       503: {
         headers: {
@@ -7568,7 +7571,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
-      /** @description The promotion is refused (`promotion_refused`); the message says why: the owner still holds the graph, the graph is not at `expected_epoch`, this node is not the one named or has no complete replica, the replica may lack acknowledged writes, or the cluster changed meanwhile. `promotion_not_assigned`: the operator has not assigned this promotion to this node. Nothing was changed. */
+      /** @description The promotion is refused (`promotion_refused`); the message says why: the owner still holds the graph, the graph is not at `expected_epoch`, this node is not the one named or has no complete replica, its internal listener is not open, the replica may lack acknowledged writes, or the cluster changed meanwhile. `promotion_not_assigned`: the operator has not assigned this promotion to this node. Nothing was changed. */
       409: {
         headers: {
           [name: string]: unknown;

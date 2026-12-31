@@ -185,7 +185,7 @@ async fn the_listener_binds_its_address_or_retries() {
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let free_address = free.local_addr().unwrap().to_string();
     drop(free);
-    for listen in [address.as_str(), free_address.as_str()] {
+    for (listen, open) in [(address.as_str(), false), (free_address.as_str(), true)] {
         let dir = TempDir::new("bind");
         let (config, _client) = config(&plane, "n0", listen, true, &dir);
         let service = Service::with_config(
@@ -196,6 +196,12 @@ async fn the_listener_binds_its_address_or_retries() {
         );
         start(&service, Arc::default(), &config);
         tokio::time::sleep(Duration::from_millis(50)).await;
+        let cluster = service.cluster().unwrap();
+        assert_eq!(cluster.is_listening_internally(), open);
+        let closed = cluster
+            .readiness_causes()
+            .contains(&crate::cluster::readiness::Cause::InternalListener);
+        assert_eq!(closed, !open);
     }
     // The free address now answers on the internal routes only.
     let peer = HttpPeer::plain_for_test(
