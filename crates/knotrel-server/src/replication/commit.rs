@@ -262,6 +262,7 @@ impl Commits {
             heard,
             since,
             limited: _,
+            blocked: _,
         } = &mut *state;
         if *ended {
             return None;
