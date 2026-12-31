@@ -301,6 +301,9 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build
             .is_some_and(crate::ClusterSettings::backup_discovery),
     );
     if let Some(socket) = socket {
+        // This socket has the node's address, so the node's own listener
+        // cannot open: the test serves the internal routes in its place.
+        service.cluster().unwrap().listens_internally(true);
         socket.set_nonblocking(true).unwrap();
         let listener = tokio::net::TcpListener::from_std(socket).unwrap();
         let routes = internal.clone();
