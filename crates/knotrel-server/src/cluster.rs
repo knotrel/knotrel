@@ -1662,6 +1662,17 @@ impl ClusterNode {
         expected: Epoch,
     ) -> Result<Epoch, ControlPlaneError> {
         let lease = self.valid_lease()?;
+        self.claim_under(lease, tenant, graph, expected).await
+    }
+
+    /// [`Self::claim`] under `lease`, which was valid when the caller read it.
+    async fn claim_under(
+        &self,
+        lease: LeaseId,
+        tenant: &knotrel_runtime::TenantId,
+        graph: &knotrel_cluster::GraphId,
+        expected: Epoch,
+    ) -> Result<Epoch, ControlPlaneError> {
         let next = expected
             .next()
             .ok_or(ControlPlaneError::Conflict(Conflict::EpochExhausted))?;
@@ -1719,6 +1730,11 @@ impl ClusterNode {
         known: Option<knotrel_storage::wal::CommitPosition>,
     ) -> Result<Epoch, ControlPlaneError> {
         let graph = &entry.graph;
+        // Before the graph is withheld: a claim that this node holds then is
+        // under this lease or an earlier one, so either it goes on and this
+        // claim is refused, or it ended before this one is granted
+        // ([`crate::replication::serve::Leading::serve`]).
+        let lease = self.valid_lease()?;
         let replicated = entry.replica_set.is_some();
         if replicated {
             let handle = knotrel_runtime::GraphId::parse(graph.as_str())
@@ -1729,7 +1745,7 @@ impl ClusterNode {
             })?;
             self.leading().withhold(graph, &handle);
         }
-        let epoch = self.claim(tenant, graph, entry.epoch).await?;
+        let epoch = self.claim_under(lease, tenant, graph, entry.epoch).await?;
         if replicated {
             self.leading().claimed_knowing(graph, epoch, known);
         }
