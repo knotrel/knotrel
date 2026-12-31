@@ -272,7 +272,12 @@ impl Leading {
             let accepts = u64::from(status.accepts_writes);
             counts.accepting += accepts;
             counts.refusing += 1 - accepts;
-            for node in &led.replicas.lock().nodes {
+            let replicas = led.replicas.lock();
+            let behind = led.commits.behind(&replicas.nodes);
+            counts.furthest.records = counts.furthest.records.max(behind.records);
+            counts.furthest.time = counts.furthest.time.max(behind.time);
+            counts.blocked += u64::from(led.commits.is_blocked());
+            for node in &replicas.nodes {
                 let member = u64::from(status.in_sync.contains(node));
                 counts.in_sync += member;
                 counts.behind += 1 - member;
@@ -343,6 +348,11 @@ pub(crate) struct Counts {
     pub(crate) refusing: u64,
     pub(crate) in_sync: u64,
     pub(crate) behind: u64,
+    /// The replica that is furthest behind, by records and by time.
+    pub(crate) furthest: super::commit::Behind,
+    /// The graphs with a write that waits for its commit with too few nodes in
+    /// sync.
+    pub(crate) blocked: u64,
 }
 
 impl std::fmt::Debug for Led {

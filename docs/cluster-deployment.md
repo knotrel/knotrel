@@ -1270,7 +1270,9 @@ the owner: the graph waits for that node, or for the
 
 ### What to watch
 
-`knotrel_cluster_replicated_graphs`, `knotrel_cluster_graph_replicas` and
+`knotrel_cluster_replicated_graphs`, `knotrel_cluster_graph_replicas`,
+`knotrel_cluster_replica_lag_records`, `knotrel_cluster_replica_lag_seconds`,
+`knotrel_cluster_blocked_commits` and
 `knotrel_cluster_lost_acknowledged_writes_total`
 ([observability contract](observability-contract.md#27-cluster-metrics-experimental-new-in-18)),
 with their [suggested alerts](alerting.md#cluster-mode).

@@ -73,6 +73,20 @@ struct State {
     /// Whether writes are refused while the replicas lag: at level `leader`,
     /// with replicas.
     limited: bool,
+    /// Whether a write in the log waits for its commit with too few members
+    /// in sync to commit it.
+    blocked: bool,
+}
+
+/// How far a graph's replicas are behind its leader: the furthest of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Behind {
+    /// The records that the replica lacks. A replica that this leader has not
+    /// heard of yet does not count.
+    pub(crate) records: u64,
+    /// The time since a replica last had the whole log, or since the node
+    /// leads; zero for one that lacks nothing.
+    pub(crate) time: Duration,
 }
 
 /// The last fetch of a replica.
@@ -123,6 +137,7 @@ impl Commits {
                 heard: BTreeMap::new(),
                 since: Instant::now(),
                 limited: false,
+                blocked: false,
             }),
             moved: Condvar::new(),
             progress: watch::Sender::new(Progress { synced, commit }),
@@ -290,6 +305,31 @@ impl Commits {
         }
     }
 
+    /// How far `replicas` are behind.
+    pub(super) fn behind(&self, replicas: &BTreeSet<ClusterNodeId>) -> Behind {
+        let state = self.state.lock();
+        let end = state.leader.end();
+        let mut furthest = Behind::default();
+        for node in replicas {
+            let heard = state.heard.get(node);
+            if heard.is_some_and(|heard| heard.synced >= end) {
+                continue;
+            }
+            let records = heard.map_or(0, |heard| end.get() - heard.synced.get());
+            let last = heard.and_then(|heard| heard.caught_up);
+            let time = last.map_or(state.since, |at| at.max(state.since)).elapsed();
+            furthest.records = furthest.records.max(records);
+            furthest.time = furthest.time.max(time);
+        }
+        furthest
+    }
+
+    /// Whether a write that is in the leader's log waits for its commit with
+    /// too few members in sync.
+    pub(super) fn is_blocked(&self) -> bool {
+        self.state.lock().blocked
+    }
+
     /// Judges the members' lag only from now on: this node refused their
     /// fetches until now.
     pub(super) fn restart_lag(&self) {
@@ -357,30 +397,33 @@ impl CommitGate for Commits {
         self.progress
             .send_modify(|progress| progress.synced = progress.synced.max(end));
         let mut state = self.state.lock();
-        loop {
+        let committed = loop {
             if state.leader.commit() >= Some(end) {
-                return true;
+                break true;
             }
             if state.ended {
-                return false;
+                break false;
             }
             let wait = if state.leader.accepts_writes() {
                 Wait::Confirming
             } else {
                 Wait::Blocked
             };
+            state.blocked = wait == Wait::Blocked;
             // Without the lock: it refuses queued writes and asks for the
             // claim. A confirmation that arrives meanwhile is seen below.
             let go_on = parking_lot::MutexGuard::unlocked(&mut state, || waiting(wait));
             if state.leader.commit() >= Some(end) {
-                return true;
+                break true;
             }
             if !go_on {
                 state.ended = true;
-                return false;
+                break false;
             }
             self.moved.wait_for(&mut state, POLL);
-        }
+        };
+        state.blocked = false;
+        committed
     }
 }
 
@@ -433,6 +476,12 @@ impl Commits {
             epochs: log.epochs(),
         };
         assert_eq!(self.fetch(&log.epochs(), &fetch), FetchDecision::Records);
+    }
+
+    /// How far `node` is behind, and whether a commit is blocked.
+    pub(crate) fn behind_for_test(&self, node: &str) -> (Behind, bool) {
+        let nodes = BTreeSet::from([ClusterNodeId::new(node).unwrap()]);
+        (self.behind(&nodes), self.is_blocked())
     }
 
     /// Asks etcd to add `node`; the answer is still to come.
