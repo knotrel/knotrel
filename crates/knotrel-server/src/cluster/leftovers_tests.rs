@@ -7,7 +7,6 @@
 //! before one of its methods ([`ScriptedPlane::before`]) places another
 //! node's transaction, or a whole round, at one exact point.
 
-use std::future::Future;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -22,7 +21,7 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::migration::test_support::*;
-use crate::scripted_plane::ScriptedPlane;
+use crate::scripted_plane::{ScriptedPlane, at_once};
 
 const PLACED: &str = "g_00000000-0000-4000-8000-0000000000b1";
 
@@ -36,16 +35,6 @@ fn node_id(name: &str) -> ClusterNodeId {
 
 fn unavailable() -> ControlPlaneError {
     ControlPlaneError::Unavailable("scripted".into())
-}
-
-/// The output of `future`, which must not wait for anything.
-fn at_once<T>(future: impl Future<Output = T>) -> T {
-    let mut future = std::pin::pin!(future);
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    match future.as_mut().poll(&mut context) {
-        std::task::Poll::Ready(output) => output,
-        std::task::Poll::Pending => panic!("the future waits"),
-    }
 }
 
 async fn entry(plane: &MemoryControlPlane, id: &str) -> Option<Versioned<CatalogEntry>> {

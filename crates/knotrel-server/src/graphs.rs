@@ -93,6 +93,11 @@ impl Graphs {
             idempotency: Mutex::new(Idempotency::default()),
         }
     }
+
+    /// The server's time limit for one request.
+    pub(crate) fn request_timeout(&self) -> std::time::Duration {
+        self.config.request_timeout()
+    }
 }
 
 /// Recently used idempotency keys of successful creations, per tenant, in

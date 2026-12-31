@@ -49,6 +49,11 @@ impl ScriptedPlane {
         }
     }
 
+    /// The connection that calls are passed on to, to inject a fault.
+    pub(crate) fn client(&self) -> MemoryClient {
+        self.inner.clone()
+    }
+
     /// Answers the next authentication probe with `outcome`, or never
     /// with `None`.
     pub(crate) fn probe(&self, outcome: Option<kc::AuthProbe>) {
@@ -86,6 +91,17 @@ impl ScriptedPlane {
         let mut script = self.script.lock();
         let at = script.iter().position(|(name, _)| *name == method)?;
         Some(script.remove(at).1)
+    }
+}
+
+/// The output of `future`, which must not wait for anything: a step of
+/// [`ScriptedPlane::before`] uses the in-memory client, whose futures are ready.
+pub(crate) fn at_once<T>(future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => panic!("the future waits"),
     }
 }
 

@@ -2607,6 +2607,14 @@ cluster catalog cannot be reached the answer is 503 `cluster_unavailable`
 and nothing was recorded; when the answer was lost it is 503 `unavailable`,
 and reading the graph tells whether the request was recorded.
 
+A node records its capacity in the cluster catalog again whenever it changes.
+If the destination does so while your request is being recorded, the server
+reads the cluster again and repeats the request on what it finds: at most three
+attempts, all begun within half of `KNOTREL_REQUEST_TIMEOUT_MS`. It does not
+repeat a request whose outcome is unknown, or once the graph has another owner.
+When the attempts run out, the answer is 409 `move_refused` with "the cluster
+changed meanwhile"; nothing was recorded, and you can send the request again.
+
 **Draining a node.** Before stopping a node for good, or for maintenance,
 drain it: send its identifier to any node.
 
