@@ -41,7 +41,12 @@ fn fetch(commits: &Commits, node: &str, end: u64) {
 
 /// The change asked for: the node, and whether it joins.
 fn next(commits: &Commits) -> Option<(String, bool)> {
-    let change = commits.next_change(&names(&["n2", "n3"]), SHORT)?;
+    next_within(commits, SHORT)
+}
+
+/// As [`next`], for members that may lag for `lag`.
+fn next_within(commits: &Commits, lag: Duration) -> Option<(String, bool)> {
+    let change = commits.next_change(&names(&["n2", "n3"]), lag)?;
     Some((change.node.as_str().to_owned(), change.joins))
 }
 
@@ -82,23 +87,29 @@ fn a_replica_joins_when_it_has_everything_and_leaves_when_it_lags() {
 }
 
 /// Under constant writes a replica never has the newest record when it asks.
+///
+/// The writes go on for longer than `LAG`, and the pause between two of them
+/// is far shorter: a busy machine may sleep for much longer than it was asked.
 #[test]
 fn a_member_that_keeps_up_with_constant_writes_stays() {
+    const LAG: Duration = Duration::from_secs(2);
+    const PAUSE: Duration = Duration::from_millis(250);
     let commits = Commits::for_test(&["n1", "n2"], 4, 4);
     fetch(&commits, "n2", 4);
     for end in 5..15 {
-        std::thread::sleep(SHORT / 4);
+        std::thread::sleep(PAUSE);
         commits.synced_for_test(end);
         fetch(&commits, "n2", end - 1);
-        assert_eq!(next(&commits), None, "at {end}");
+        assert_eq!(next_within(&commits, LAG), None, "at {end}");
     }
     // One that stays at the same position does not keep up.
     for end in 15..25 {
-        std::thread::sleep(SHORT / 4);
+        std::thread::sleep(PAUSE);
         commits.synced_for_test(end);
         fetch(&commits, "n2", 14);
     }
-    assert_eq!(next(&commits), Some(("n2".to_owned(), false)));
+    let leaves = Some(("n2".to_owned(), false));
+    assert_eq!(next_within(&commits, LAG), leaves);
 }
 
 /// The same replica also joins, at level `leader`, where everything synced is
