@@ -557,7 +557,12 @@ verified on 2026-12-28 against the server built from the release branch
 (version 1.8.0, `1620ca1`) and against server 1.7.0 built from tag `v1.7.0`
 (`cc2883c`): browser tests on Linux, Chromium and Firefox, 38 of 38 against
 each server. Server 1.6 was not tested again with console 1.8, so it is
-outside the 1.8 range; console 1.7 keeps its range.
+outside the 1.8 range; console 1.7 keeps its range. Console 1.9.0 was
+verified on 2027-01-01 against the server built from the release branch
+(version 1.9.0, `7ed834f`) and against server 1.8.0 built from tag `v1.8.0`
+(`5975a87`): browser tests on Linux, Chromium and Firefox, 38 of 38 against
+each server. Server 1.7 was not tested again with console 1.9, so it is
+outside the 1.9 range; console 1.8 keeps its range.
 
 Within a supported server version, the server flags decide what is available;
 see [Server flags, in short](#server-flags-in-short).
