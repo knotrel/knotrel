@@ -457,7 +457,8 @@ async fn a_crash_at_any_step_leaves_the_graph_empty_or_complete() {
     let replace = format!("{id}.replace");
     let replaced = format!("{id}.replaced");
     // The directories the crash left, and whether the import happened.
-    let states: [(&str, &[(&str, &Path)], bool); 5] = [
+    type State<'a> = (&'a str, &'a [(&'a str, &'a Path)], bool);
+    let states: [State<'_>; 5] = [
         ("while staging", &[(&id, &empty), (&replace, &empty)], false),
         ("staged", &[(&id, &empty), (&replace, &complete)], false),
         (
