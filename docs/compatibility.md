@@ -380,6 +380,11 @@ The same table, for the running build, is
   start upgrades the catalog from version 1 to 2; a new data directory starts
   in version 2. Afterwards 1.4 can no longer open the directory. 1.5 still
   opens it outside cluster mode and keeps writing version 2 there.
+- **Upgrading from 1.8 to 1.9** rewrites nothing, and 1.8 can still open the
+  directory afterwards, unless a graph has been
+  [replicated](http-api.md#replicating-a-graph-cluster-mode-experimental-new-in-19).
+  The log of a replicated graph uses segment version 2, and its copies on
+  other nodes have a replica mark (version 1, new in 1.9): 1.8 reads neither.
 - **A data directory that needs a newer format** (a release that writes a
   newer version of a format than the directory holds, and no longer writes
   the older one) refuses to start unless the operator opts in with
