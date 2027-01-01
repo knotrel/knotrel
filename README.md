@@ -17,17 +17,22 @@ Add or remove connections, take nodes offline and restore them, then check
 whether two endpoints remain connected. Use it as a Rust library or an HTTP
 service alongside your existing database.
 
-**Latest release: [v1.8.0](https://github.com/knotrel/knotrel/releases/tag/v1.8.0)**
+**Latest release: [v1.9.0](https://github.com/knotrel/knotrel/releases/tag/v1.9.0)**
 (stable contract: the public Rust API, the `/v1` HTTP API and feeder protocol,
 the stable variables and metrics follow the [compatibility
 policy](docs/compatibility.md) for the whole 1.x series). Node/edge lifecycle
 is opt-in and supported on `compact-bfs` (and, since 1.1, on the
-experimental `cluster-forest`). v1.8.0 loads durable graphs
-faster when writes arrive over several connections, adds an experimental bulk
-import of a whole graph, and makes cluster mode safer with three experimental
-options, off by default: etcd authentication per node, mutual TLS between
-nodes, and a control-plane layout where each node writes only its own etcd keys
-([release notes](docs/releases/v1.8.0-release-notes.md)). v1.7.0 made the
+experimental `cluster-forest`). v1.9.0 answers queries of a durable graph
+while a write is being synced to disk, and loads and restarts durable graphs
+faster. It adds, all experimental and off by default, copies of a graph on other
+cluster nodes, one of which an operator can make the owner when a node is lost,
+and TLS on the client listener, with clients identified by certificate
+([release notes](docs/releases/v1.9.0-release-notes.md)). v1.8.0 made durable
+graphs load faster over several connections, added an experimental bulk import
+of a whole graph, and made cluster mode safer with per-node etcd
+authentication, mutual TLS between nodes and a control-plane layout where each
+node writes only its own etcd keys
+([v1.8.0 notes](docs/releases/v1.8.0-release-notes.md)). v1.7.0 made the
 PostgreSQL feeder catch up with a backlog much faster while the server answers
 queries: with 16 query clients it keeps 82 % of its unloaded rate, against
 about half in v1.6.0
@@ -69,8 +74,8 @@ Take A offline: B keeps the endpoints connected. Take B offline too: the
 connection is lost. Restore A: the connection returns without recreating its
 configured edges.
 
-Download and extract the **v1.8.0** server for your platform from the
-[release assets](https://github.com/knotrel/knotrel/releases/tag/v1.8.0),
+Download and extract the **v1.9.0** server for your platform from the
+[release assets](https://github.com/knotrel/knotrel/releases/tag/v1.9.0),
 [verify its checksum](#installing-a-release), and clone this repository for the
 example. With Python 3.9 or newer, run from the repository root:
 
@@ -125,7 +130,7 @@ persistent graph storage, directed reachability or electrical simulation.
 
 ```toml
 [dependencies]
-knotrel-core = "1.8"
+knotrel-core = "1.9"
 ```
 
 ```rust
@@ -184,7 +189,10 @@ and the restart/rebuild procedure.
 > forwards ([authentication](docs/http-api.md#authentication-opt-in)); it does not
 > make untrusted exposure supported. Graph resources (`/v1/graphs`, same
 > release, experimental) are scoped to the tenant of that identity
-> ([graph resources](docs/http-api.md#graph-resources-experimental-new-in-13)). It
+> ([graph resources](docs/http-api.md#graph-resources-experimental-new-in-13)).
+> Since v1.9.0 (experimental): `KNOTREL_TLS=server` encrypts the listener, and
+> `KNOTREL_AUTH=client-certificate` identifies known clients without a gateway
+> ([TLS on the client listener](docs/deployment.md#tls-on-the-client-listener)). It
 > listens on loopback by default and refuses a non-loopback address unless
 > `KNOTREL_ALLOW_NON_LOOPBACK=true`. Run it inside a trusted deployment boundary,
 > or behind an external gateway that you configure separately; no gateway is
@@ -241,7 +249,7 @@ regression qualification, engine/competitor comparisons and algorithm
 experiments, each labelled with the version and host it actually measured.
 [Performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md) summarizes, for
 users, the latest measured release against the previous one
-(v1.7.0 against v1.6.0; v1.8.0 has no performance qualification), with its limits, and the
+(v1.7.0 against v1.6.0; v1.8.0 and v1.9.0 have no performance qualification), with its limits, and the
 [performance site](https://knotrel.github.io/knotrel-benchmarks/) publishes
 the release reports from 1.0.0. Earlier comparisons are
 kept separately in the [performance history](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-history.md);
@@ -383,13 +391,23 @@ throughput and p99 are within 1 % of v1.6.0
 v1.8.0 has no performance qualification against v1.7.0. Its release notes give
 figures from short development runs on one Mac, with their limits
 ([release notes](docs/releases/v1.8.0-release-notes.md#performance)).
+v1.9.0 has no performance qualification either, but it was measured side by side
+with v1.8.0 on one Mac: one node, durable graphs, the `cluster-forest` engine, two
+graphs. Queries that run during updates are much faster: their p95 went from
+2.6–3.1 ms to 0.08–0.15 ms. Queries without updates and the median time of an
+update are level. No result is worse beyond the 10 % margin (25 % for p99); CPU
+per request is up to 8 % higher in one load
+([release notes](docs/releases/v1.9.0-release-notes.md#performance),
+[report](https://github.com/knotrel/knotrel-benchmarks/blob/63d739222893a767fddd7a379e583dd73280dd91/results/ext-connectivity-v1.9.0/report/REPORT.md)).
 
-Knotrel 1.7.0 was also compared with PostgreSQL and Neo4j on the same graphs,
-on one Mac. Which one is faster depends on the workload: Knotrel usually on
-read-only queries, Neo4j under many durable writes with queries, PostgreSQL at
-loading a graph
-([results and limits](https://knotrel.github.io/knotrel-benchmarks/external/ext-connectivity-v1.7.0-paper.html),
-[data](https://doi.org/10.5281/zenodo.25598809)).
+Knotrel 1.9.0 was also compared with PostgreSQL and Neo4j, on the same Mac, on
+graphs where 1.7.0 had been weak. In most of those measurements it now does
+better, but not in all: PostgreSQL still answers some queries sooner, uses
+less CPU for some updates and restarts sooner on large graphs. Knotrel's
+developer ran the comparison, and it is not a general ranking
+([results and limits](https://knotrel.github.io/knotrel-benchmarks/external/ext-connectivity-v1.9.0.html)). The wider
+[1.7.0 comparison](https://knotrel.github.io/knotrel-benchmarks/external/ext-connectivity-v1.7.0-paper.html)
+covers more graphs ([data](https://doi.org/10.5281/zenodo.25598809)).
 
 ## Installing a release
 
@@ -404,28 +422,28 @@ the SHA-256 checksum before running.
 
 ```sh
 # Verify checksum on Linux:
-sha256sum -c knotrel-server-v1.8.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c knotrel-server-v1.9.0-x86_64-unknown-linux-gnu.tar.gz.sha256
 # Or on macOS:
-# shasum -a 256 -c knotrel-server-v1.8.0-aarch64-apple-darwin.tar.gz.sha256
+# shasum -a 256 -c knotrel-server-v1.9.0-aarch64-apple-darwin.tar.gz.sha256
 
 # Extract and start on Linux (x86_64):
-tar -xzf knotrel-server-v1.8.0-x86_64-unknown-linux-gnu.tar.gz
-cd knotrel-server-v1.8.0-x86_64-unknown-linux-gnu
+tar -xzf knotrel-server-v1.9.0-x86_64-unknown-linux-gnu.tar.gz
+cd knotrel-server-v1.9.0-x86_64-unknown-linux-gnu
 ./knotrel-server
 
 # Or on macOS (Apple Silicon):
-# tar -xzf knotrel-server-v1.8.0-aarch64-apple-darwin.tar.gz
-# cd knotrel-server-v1.8.0-aarch64-apple-darwin
+# tar -xzf knotrel-server-v1.9.0-aarch64-apple-darwin.tar.gz
+# cd knotrel-server-v1.9.0-aarch64-apple-darwin
 # ./knotrel-server
 ```
 
 On Windows (PowerShell):
 ```powershell
 # Compare the displayed hash with the downloaded .sha256 file before extracting.
-Get-FileHash -Algorithm SHA256 knotrel-server-v1.8.0-x86_64-pc-windows-msvc.zip
-Get-Content knotrel-server-v1.8.0-x86_64-pc-windows-msvc.zip.sha256
-Expand-Archive knotrel-server-v1.8.0-x86_64-pc-windows-msvc.zip -DestinationPath .
-cd knotrel-server-v1.8.0-x86_64-pc-windows-msvc
+Get-FileHash -Algorithm SHA256 knotrel-server-v1.9.0-x86_64-pc-windows-msvc.zip
+Get-Content knotrel-server-v1.9.0-x86_64-pc-windows-msvc.zip.sha256
+Expand-Archive knotrel-server-v1.9.0-x86_64-pc-windows-msvc.zip -DestinationPath .
+cd knotrel-server-v1.9.0-x86_64-pc-windows-msvc
 .\knotrel-server.exe
 ```
 
@@ -445,16 +463,16 @@ aliases) are reserved and ignored, so one environment file can serve both.
 | `KNOTREL_ENGINE` | `compact-bfs` | `compact-bfs`, experimental `ett` or `hdt` (or `cluster-forest`, since 1.1); see [Choosing an engine](docs/choosing-an-engine.md) |
 | `KNOTREL_MAX_PENDING_JOBS` | `32` | Positive limit on queued plus running graph jobs |
 | `KNOTREL_MAX_CONCURRENT_QUERIES` | unset | Experimental (new in 1.2): bounds how many all-query requests run at once, to leave CPU to a feeder catching up; unset is recommended; it can reduce query throughput ([bounded query concurrency](docs/http-api.md#bounded-query-concurrency-experimental-new-in-12)) |
-| `KNOTREL_AUTH` | `none` | Experimental (new in 1.3): `gateway-identity` authorizes every request from identity headers set by a trusted gateway ([authentication](docs/http-api.md#authentication-opt-in)); `KNOTREL_AUTH_TRUSTED_PEERS` optionally restricts the peers that may send them |
+| `KNOTREL_AUTH` | `none` | Experimental (new in 1.3): `gateway-identity` authorizes every request from identity headers set by a trusted gateway ([authentication](docs/http-api.md#authentication-opt-in)); `KNOTREL_AUTH_TRUSTED_PEERS` optionally restricts the peers that may send them. New in 1.9: `client-certificate` identifies each client by its certificate, without a gateway ([guide](docs/deployment.md#clients-identified-by-certificate)) |
 | `KNOTREL_TENANT_MAX_GRAPHS` | `16` | Experimental (new in 1.3): graphs a tenant may own through [`/v1/graphs`](docs/http-api.md#graph-resources-experimental-new-in-13); see also `KNOTREL_TENANT_MAX_PENDING_JOBS` and `KNOTREL_TENANT_MAX_EXECUTING_JOBS` |
 | `KNOTREL_SNAPSHOT_DIR` | unset | Experimental (new in 1.3), source-managed mode only: enables `POST /v1/snapshots` and restore of the newest snapshot at startup ([snapshots](docs/http-api.md#snapshots-opt-in)) |
 | `KNOTREL_DATA_DIR` | unset | Experimental (new in 1.4): data directory for [persisted](docs/http-api.md#persisted-graphs-experimental-new-in-14) and [durable](docs/http-api.md#durable-graphs-experimental-new-in-14) graphs; `KNOTREL_MODE=durable` makes the default graph durable |
 | `KNOTREL_BACKUP_DIR` | unset | Experimental (new in 1.4): backup directory, outside the data directory ([backup and restore](docs/http-api.md#backup-and-restore-experimental-new-in-14)) |
 | `KNOTREL_BACKUP_STALL_TIMEOUT_MS` | `30000` | Experimental (new in 1.9): longest time one file operation on the backup directory may take |
 | `KNOTREL_STORAGE_FORMAT_UPGRADE` | `false` | Experimental (new in 1.5): `true` allows rewriting a data directory into a newer storage format; without it, a directory that needs one refuses to start. Back up first: the previous release cannot open an upgraded directory ([storage format versions](docs/compatibility.md#71-storage-format-versions)) |
-| `KNOTREL_CLUSTER` | `false` | Experimental (new in 1.5): `true` turns cluster mode on, with the `KNOTREL_CLUSTER_*` settings for this node's identity, advertised URL, internal listener and etcd control plane; it requires `KNOTREL_DATA_DIR` and `KNOTREL_STORAGE_FORMAT_UPGRADE=true` ([cluster mode](docs/http-api.md#cluster-mode-experimental-new-in-15)). New in 1.8: `KNOTREL_CLUSTER_ETCD_AUTH` and `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE` turn on per-node etcd authentication ([etcd authentication](docs/cluster-deployment.md#etcd-authentication)), and `KNOTREL_CLUSTER_INTERNAL_TLS=mutual` with `KNOTREL_CLUSTER_INTERNAL_CA_FILE`, `_CERT_FILE` and `_KEY_FILE` turns on native mutual TLS between nodes ([internal mutual TLS](docs/cluster-deployment.md#internal-mutual-tls)), and control-plane layout 2, where each node can write only its own etcd keys, adds `KNOTREL_CLUSTER_SIGNING_KEY_FILE` and `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` ([layout 2](docs/cluster-deployment.md#control-plane-layout-2)), set up and upgraded with the experimental operator commands `knotrel-server cluster ...` ([cluster operations](docs/cluster-operations.md)) |
+| `KNOTREL_CLUSTER` | `false` | Experimental (new in 1.5): `true` turns cluster mode on, with the `KNOTREL_CLUSTER_*` settings for this node's identity, advertised URL, internal listener and etcd control plane; it requires `KNOTREL_DATA_DIR` and `KNOTREL_STORAGE_FORMAT_UPGRADE=true` ([cluster mode](docs/http-api.md#cluster-mode-experimental-new-in-15)). New in 1.8: `KNOTREL_CLUSTER_ETCD_AUTH` and `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE` turn on per-node etcd authentication ([etcd authentication](docs/cluster-deployment.md#etcd-authentication)), and `KNOTREL_CLUSTER_INTERNAL_TLS=mutual` with `KNOTREL_CLUSTER_INTERNAL_CA_FILE`, `_CERT_FILE` and `_KEY_FILE` turns on native mutual TLS between nodes ([internal mutual TLS](docs/cluster-deployment.md#internal-mutual-tls)), and control-plane layout 2, where each node can write only its own etcd keys, adds `KNOTREL_CLUSTER_SIGNING_KEY_FILE` and `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` ([layout 2](docs/cluster-deployment.md#control-plane-layout-2)), set up and upgraded with the experimental operator commands `knotrel-server cluster ...` ([cluster operations](docs/cluster-operations.md)). New in 1.9: a durable graph can have [replicas](docs/cluster-deployment.md#replicated-graphs) on other nodes, off by default; `KNOTREL_CLUSTER_ZONE`, `KNOTREL_CLUSTER_MAX_REPLICAS` and `KNOTREL_CLUSTER_REPLICA_*` say where they go and how far they may fall behind |
 | `KNOTREL_MEMORY_BUDGET` | unset | Experimental (new in 1.4): global budget of accounted bytes, not an RSS limit; unset turns memory accounting off ([memory budgets and residency](docs/http-api.md#memory-budgets-and-residency-experimental-new-in-14)) |
-| `KNOTREL_RATE_LIMIT` | `off` | Experimental (new in 1.4): requests per authenticated identity, `<n>/s` or `<n>/min`; requires `KNOTREL_AUTH=gateway-identity` ([rate limits](docs/http-api.md#rate-limits)); see also `KNOTREL_AUDIT` |
+| `KNOTREL_RATE_LIMIT` | `off` | Experimental (new in 1.4): requests per authenticated identity, `<n>/s` or `<n>/min`; requires `KNOTREL_AUTH=gateway-identity` or `client-certificate` ([rate limits](docs/http-api.md#rate-limits)); see also `KNOTREL_AUDIT` |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | `4` | Source-managed mode: admission permits reserved for feeder events, barriers and gaps, which queries never use (since v0.9.0) |
 | `KNOTREL_MAX_NODES` | `100000` | Maximum registered nodes; zero allowed; `unlimited` opts out |
 | `KNOTREL_MAX_EDGES` | `500000` | Maximum live edges (registered edges with lifecycle support); zero allowed; `unlimited` opts out |
@@ -522,7 +540,7 @@ metrics. See [the console documentation](docs/console.md).
 - [Threat model](docs/threat-model.md) (since v1.0.0): threats per trust boundary for the supported exposure, each mitigation with the test that validates it, and residual risks. Vulnerability reporting: [SECURITY.md](SECURITY.md).
 - [Reproducible release builds](docs/releases/reproducible-build.md) (since v1.0.0): how to rebuild a release binary from its tag and compare it, Linux and macOS only.
 - [Architecture decisions](docs/architecture/0001-foundation.md): contracts, costs and scope, starting with ADR 0001.
-- [v1.8.0 release notes](docs/releases/v1.8.0-release-notes.md), [v1.7.0](docs/releases/v1.7.0-release-notes.md), [v1.6.0](docs/releases/v1.6.0-release-notes.md), [v1.5.0](docs/releases/v1.5.0-release-notes.md), [v1.4.0](docs/releases/v1.4.0-release-notes.md), [v1.3.0](docs/releases/v1.3.0-release-notes.md), [v1.2.0](docs/releases/v1.2.0-release-notes.md), [v1.1.0](docs/releases/v1.1.0-release-notes.md), [v1.0.0](docs/releases/v1.0.0-release-notes.md), [v0.9.0](docs/releases/v0.9.0-release-notes.md), [v0.8.0](docs/releases/v0.8.0-release-notes.md), [v0.7.0](docs/releases/v0.7.0-release-notes.md), [v0.6.0](docs/releases/v0.6.0-release-notes.md), [v0.5.0](docs/releases/v0.5.0-release-notes.md), [v0.4.0](docs/releases/v0.4.0-release-notes.md) and [v0.3.0](docs/releases/v0.3.0-release-notes.md) release notes: scope, qualification outcomes, platform coverage and limitations.
+- [v1.9.0 release notes](docs/releases/v1.9.0-release-notes.md), [v1.8.0](docs/releases/v1.8.0-release-notes.md), [v1.7.0](docs/releases/v1.7.0-release-notes.md), [v1.6.0](docs/releases/v1.6.0-release-notes.md), [v1.5.0](docs/releases/v1.5.0-release-notes.md), [v1.4.0](docs/releases/v1.4.0-release-notes.md), [v1.3.0](docs/releases/v1.3.0-release-notes.md), [v1.2.0](docs/releases/v1.2.0-release-notes.md), [v1.1.0](docs/releases/v1.1.0-release-notes.md), [v1.0.0](docs/releases/v1.0.0-release-notes.md), [v0.9.0](docs/releases/v0.9.0-release-notes.md), [v0.8.0](docs/releases/v0.8.0-release-notes.md), [v0.7.0](docs/releases/v0.7.0-release-notes.md), [v0.6.0](docs/releases/v0.6.0-release-notes.md), [v0.5.0](docs/releases/v0.5.0-release-notes.md), [v0.4.0](docs/releases/v0.4.0-release-notes.md) and [v0.3.0](docs/releases/v0.3.0-release-notes.md) release notes: scope, qualification outcomes, platform coverage and limitations.
 - [v0.2.0](docs/releases/v0.2.0-release-notes.md) and [v0.1.0](docs/releases/v0.1.0-release-notes.md) release notes, and the [v0.1.0 scope](docs/releases/v0.1.0-scope.md).
 - [Release procedure](docs/releases/release-procedure.md): verification, packaging and authorized publication.
 - [Contributing](CONTRIBUTING.md): quality and documentation requirements.

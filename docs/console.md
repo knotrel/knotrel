@@ -17,9 +17,9 @@ Insight:
 
 ![Browser: the node list fills the height; the selected node shows its state, neighbors and a connectivity check](images/console/browser.jpg)
 
-> **Status: released (1.8.0, 2026-12-28)**, together with server 1.8.0.
-> Image `ghcr.io/knotrel/knotrel-console:1.8.0`; archive on the
-> [GitHub Release v1.8.0](https://github.com/knotrel/knotrel/releases/tag/v1.8.0).
+> **Status: released (1.9.0, 2027-01-02)**, together with server 1.9.0.
+> Image `ghcr.io/knotrel/knotrel-console:1.9.0`; archive on the
+> [GitHub Release v1.9.0](https://github.com/knotrel/knotrel/releases/tag/v1.9.0).
 
 The console is a static React application, released as its own artifacts
 (never inside the Rust crates or binary) and distributed in two forms:
@@ -557,14 +557,19 @@ verified on 2026-12-28 against the server built from the release branch
 (version 1.8.0, `1620ca1`) and against server 1.7.0 built from tag `v1.7.0`
 (`cc2883c`): browser tests on Linux, Chromium and Firefox, 38 of 38 against
 each server. Server 1.6 was not tested again with console 1.8, so it is
-outside the 1.8 range; console 1.7 keeps its range.
+outside the 1.8 range; console 1.7 keeps its range. Console 1.9.0 was
+verified on 2027-01-01 against the server built from the release branch
+(version 1.9.0, `7ed834f`) and against server 1.8.0 built from tag `v1.8.0`
+(`5975a87`): browser tests on Linux, Chromium and Firefox, 38 of 38 against
+each server. Server 1.7 was not tested again with console 1.9, so it is
+outside the 1.9 range; console 1.8 keeps its range.
 
 Within a supported server version, the server flags decide what is available;
 see [Server flags, in short](#server-flags-in-short).
 
 The console declares the server versions it supports in
 `console/package.json` (`knotrel.supportedServer`, currently
-`>=1.7.0 <1.9.0`): servers 1.7.x and 1.8.x, the same and the previous
+`>=1.8.0 <1.10.0`): servers 1.8.x and 1.9.x, the same and the previous
 minor. The range is read with npm (node-semver) rules, under which it admits
 no prerelease.
 It also records the SHA-256 of the `docs/openapi.yaml` revision it was

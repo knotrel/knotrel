@@ -1,8 +1,8 @@
 //! Axum HTTP transport for a single in-memory Knotrel graph.
 //!
 //! The server uses exact connectivity with bounded blocking work.
-//! State is in memory and there is no TLS, and by default no persistence and
-//! no authentication or authorization: serve it only to trusted local clients.
+//! State is in memory, and by default there is no persistence, TLS,
+//! authentication or authorization: serve it only to trusted local clients.
 //! The optional [`auth`] extension (experimental, new in 1.3) authenticates
 //! requests from a gateway-verified identity; it does not make untrusted
 //! exposure supported. With it, rate limits per identity and audit output
@@ -31,6 +31,12 @@
 //! ([`ServerConfig::with_backup_dir`]) graphs can be backed up and restored.
 //! With `KNOTREL_MEMORY_BUDGET`, memory budgets bound accounted bytes (not
 //! RSS) and inactive `bounded` graphs are unloaded and loaded on demand.
+//!
+//! New in 1.9, all experimental and opt-in: TLS on the client listener
+//! ([`ServerConfig::with_tls`]), clients identified by their certificate
+//! ([`auth::ClientCertificates`]), and in cluster mode
+//! [replicas](https://github.com/knotrel/knotrel/blob/main/docs/cluster-deployment.md#replicated-graphs)
+//! of durable graphs on other nodes.
 //!
 //! [`ServerConfig`] controls startup settings, including opt-in Prometheus metrics.
 //! Embedded callers can build a router with [`router_with_config`] or provide an
