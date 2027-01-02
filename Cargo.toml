@@ -31,7 +31,7 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 rustc-hash = "2.1"
-mimalloc = { version = "3.7", default-features = false }
+mimalloc = { version = "0.1", default-features = false }
 simd-json = "0.19"
 sonic-rs = "0.5"
 parking_lot = "0.13"
