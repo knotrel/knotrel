@@ -2014,6 +2014,9 @@ and moves. Suggested alerts are in
 | `knotrel_cluster_replicated_graphs{writes}` | gauge | the graphs with replicas that this node owns, new in 1.9, by whether it takes their writes now: `accepted`, or `refused` (too few nodes in sync, or replicas too far behind). Read at each scrape |
 | `knotrel_cluster_graph_replicas{state}` | gauge | the replicas on other nodes of the graphs that this node owns, new in 1.9: `in_sync`, or `behind` (copying the graph, catching up or lost). Read at each scrape. `GET /v1/cluster/graphs/{graph_id}` shows each replica of one graph |
 | `knotrel_cluster_held_replicas{state}` | gauge | the replicas that this node keeps of graphs owned by other nodes, new in 1.9: `applied` (the graph is in memory) or `stored` (only its log is kept, for want of memory). Read at each scrape |
+| `knotrel_cluster_replica_lag_records` | gauge, records | the most records that one replica lacks, over the graphs that this node owns, new in 1.9. It counts from what the replicas last confirmed; a replica that has not reported since this node owns the graph does not count here, but does in the next series. Read at each scrape |
+| `knotrel_cluster_replica_lag_seconds` | gauge, s | the longest time since a replica that lacks records last had all of them, or since this node owns the graph, new in 1.9; `0` when no replica lacks any. While writes go on, a healthy replica lacks the newest ones for a moment. Read at each scrape |
+| `knotrel_cluster_blocked_commits` | gauge | the graphs of this node with a write that is in the owner's log and not acknowledged, because too few nodes are in sync, new in 1.9. It commits once enough are. Read at each scrape |
 | `knotrel_cluster_placements_total{operation, outcome}` | counter | the node's decisions on where a persisted graph goes, new in 1.9. `operation` is `create` (a creation the node received) or `drain` (a graph the node moves away while it is drained; a graph no node takes is tried, and counted, again every 5 seconds). `outcome` is `local` (this node, which had room), `remote` (another node), `no_room` (no node had room), `tenant_quota` (nodes had room, but the graph's tenant is at its quota there), `fallback` (each of the 3 nodes tried refused the reservation) or `error` (the control plane failed) |
 | `knotrel_cluster_reservation_refusals_total{reason}` | counter | reservations of room on a node that the control plane refused to this node, for a creation, a drain or a requested move, new in 1.9: `capacity` (no room left), `changed` (that node registered again meanwhile), `not_registered` or `draining`. A creation or a drain then tries another node |
 | `knotrel_cluster_moves_total{outcome}` | counter | requested moves **to** this node that ended, new in 1.9: `completed` (the graph is here), `refused` (the move could not start, or the graph cannot move now), `aborted` (its source or another node ended it), `copy_failed` or `error` (the control plane failed). Except when completed, the graph stayed with its owner. A move that committed but is not finished is counted once it completes |
@@ -2070,9 +2073,9 @@ the cluster-wide tenant quota, are `create_place` audit events. On control-plane
 layout 2 a node creates every graph on itself, so a creation is `local`, or
 `no_room` when the node has no room.
 
-**Not here.** There is no series for how far a replica is behind or for how long
-writes waited for replicas. `GET /v1/cluster/graphs/{graph_id}` shows the
-position of each replica of one graph.
+**Not here.** There is no series for how long writes waited for replicas, or for
+the lag of one replica. `GET /v1/cluster/graphs/{graph_id}` shows the position of
+each replica of one graph.
 
 **Tests.** `cluster/node_tests/metrics.rs` checks that every series exists
 from startup with exactly its closed label values and nothing else, that

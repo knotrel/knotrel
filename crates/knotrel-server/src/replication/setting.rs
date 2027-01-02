@@ -21,9 +21,14 @@ use super::members::{Start, detach, lead, take_in};
 use crate::cluster::replicas::{NoPlace, Wanted, choose, every_node_can_replicate};
 use crate::cluster::{ClusterNode, audit};
 use crate::service::Service;
+use knotrel_runtime::GraphRecord;
 
 /// The pause before a transaction without an answer is looked up again.
 const RETRY: Duration = Duration::from_millis(500);
+
+/// Why a cluster on control-plane layout 1 cannot replicate.
+pub(crate) const NEEDS_LAYOUT_2: &str =
+    "replication needs control-plane layout 2, and this cluster is on layout 1";
 
 /// What a graph's `replication` is to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,10 +165,7 @@ impl From<ControlPlaneError> for Refused {
             Conflict::GraphNotFound | Conflict::GraphState { .. } => Self::NotFound,
             Conflict::NotOwner { .. } => Self::NotOwner,
             Conflict::MigrationOpen | Conflict::MoveRequested { .. } => Self::Moving,
-            Conflict::ReplicationUnsupported => Self::Unsupported(
-                "replication needs control-plane layout 2, and this cluster is on layout 1"
-                    .to_owned(),
-            ),
+            Conflict::ReplicationUnsupported => Self::Unsupported(NEEDS_LAYOUT_2.to_owned()),
             _ => Self::Unavailable(error.to_string()),
         }
     }
@@ -269,15 +271,7 @@ async fn plan(
         return Ok(None);
     }
     let record = crate::cluster::decode_record(&entry.record);
-    if !record.is_some_and(|decoded| decoded.record.mode() == Some("durable")) {
-        return Err(Refused::NotDurable);
-    }
-    if cluster.internal_tls().is_none() {
-        return Err(Refused::NoMutualTls);
-    }
-    let nodes = cluster.plane().nodes().await?;
-    every_node_can_replicate(&nodes)
-        .map_err(|blocked| Refused::Unsupported(blocked.to_string()))?;
+    let nodes = ready(cluster, record.as_ref().map(|decoded| &decoded.record)).await?;
     let before = entry.replica_set.as_ref();
     // Those that leave go on leaving, whatever the new number is.
     let leaving = before.map(|set| set.leaving.clone()).unwrap_or_default();
@@ -304,6 +298,55 @@ async fn plan(
         ack: setting.ack,
         epoch: entry.epoch,
     }))
+}
+
+/// Checks that this node and its cluster can replicate the graph of `record`,
+/// and returns the registered nodes.
+async fn ready(
+    cluster: &ClusterNode,
+    record: Option<&GraphRecord>,
+) -> Result<Vec<Versioned<NodeRegistration>>, Refused> {
+    if record.and_then(GraphRecord::mode) != Some(crate::durable::MODE) {
+        return Err(Refused::NotDurable);
+    }
+    if cluster.internal_tls().is_none() {
+        return Err(Refused::NoMutualTls);
+    }
+    let nodes = cluster.plane().nodes().await?;
+    every_node_can_replicate(&nodes)
+        .map_err(|blocked| Refused::Unsupported(blocked.to_string()))?;
+    Ok(nodes)
+}
+
+/// The replica set that a new graph of `record`, which takes `bytes` and
+/// which this node creates, starts with. `setting` has replicas.
+///
+/// # Errors
+///
+/// Why it cannot be; see [`Refused`].
+pub(crate) async fn at_creation(
+    cluster: &ClusterNode,
+    record: &GraphRecord,
+    bytes: u64,
+    setting: Setting,
+) -> Result<ReplicaSet, Refused> {
+    let nodes = ready(cluster, Some(record)).await?;
+    let wanted = Wanted {
+        leader: cluster.node_id(),
+        count: setting.replicas,
+        kept: &BTreeSet::new(),
+        bytes,
+        zones: cluster.replica_zones(),
+    };
+    let passed = cluster.draining().await?;
+    let replicas = choose(&wanted, &nodes, &passed).map_err(Refused::NoPlace)?;
+    Ok(ReplicaSet {
+        replicas,
+        leaving: BTreeSet::new(),
+        in_sync: BTreeSet::from([cluster.node_id().clone()]),
+        ack: setting.ack,
+        epoch: knotrel_cluster::Epoch::ZERO,
+    })
 }
 
 /// The replicas of `set` that stay.
@@ -401,7 +444,7 @@ pub(super) async fn write(
 }
 
 /// Writes the audit event of the setting in `entry`.
-pub(super) fn audited(
+pub(crate) fn audited(
     cluster: &ClusterNode,
     entry: &Versioned<CatalogEntry>,
     before: Option<&ReplicaSet>,

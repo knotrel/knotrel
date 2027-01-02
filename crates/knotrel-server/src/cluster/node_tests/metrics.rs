@@ -197,6 +197,9 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
         "knotrel_cluster_replicated_graphs",
         "knotrel_cluster_graph_replicas",
         "knotrel_cluster_held_replicas",
+        "knotrel_cluster_replica_lag_records",
+        "knotrel_cluster_replica_lag_seconds",
+        "knotrel_cluster_blocked_commits",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -216,11 +219,12 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
     // 3 x 4 authentication counters, 6 probe counters, the fence and
     // exclusion gauges, 2 x 9 internal TLS refusal counters and 2 reload
     // counters, 2 x 6 placement counters, 4 reservation refusal counters, 5
-    // move counters, 4 slot gauges and 3 x 2 replica gauges (no layout gauges without etcd, no
+    // move counters, 4 slot gauges, 3 x 2 replica gauges, 2 lag gauges
+    // and the blocked commits (no layout gauges without etcd, no
     // reservation gauges before the first reading).
     assert_eq!(
         samples.len(),
-        36 + (9 + 3 + 3) * 17 + 3 + 102 + 12 + 6 + 2 + 18 + 2 + 12 + 4 + 5 + 4 + 6
+        36 + (9 + 3 + 3) * 17 + 3 + 102 + 12 + 6 + 2 + 18 + 2 + 12 + 4 + 5 + 4 + 6 + 3
     );
 }
 
@@ -501,6 +505,7 @@ async fn slots_and_reservations_are_read_from_the_node() {
                 registration: registration.revision,
                 room: knotrel_cluster::Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         })
         .await

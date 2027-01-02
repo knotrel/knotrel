@@ -64,6 +64,13 @@
 //! [`EtcdLayout2::check_write_role`] lets a node find its exclusion, whose
 //! timing is [`EXCLUSION_WAIT`].
 //!
+//! **Replicated graphs (new in 1.9).** On layout 2 a catalog entry can hold a
+//! [`ReplicaSet`]: the nodes with copies of the graph and those in sync. Its
+//! leader changes it with a [`ReplicaSetChange`], and a [`PromotionRequest`],
+//! which the operator assigns first, makes a replica the owner. A
+//! [`NodeInventory`] of each node rebuilds the catalog on a new etcd
+//! ([`CatalogRebuild`]).
+//!
 //! The crate depends on no other Knotrel crate: identifiers are plain
 //! validated text, and graph records are opaque to it.
 //!
@@ -130,6 +137,7 @@
 //!         registration: registration.revision,
 //!         room: Room { graphs: Some(1), bytes: None },
 //!     },
+//!     replica_set: None,
 //!     now_ms: 1_700_000_000_000,
 //! }))?;
 //! assert!(matches!(created, CreateOutcome::Created(_)));

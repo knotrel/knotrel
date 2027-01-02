@@ -89,6 +89,7 @@ async fn placed(plane: &MemoryControlPlane, owner: &Node, id: &str, record: Stri
                 registration: registration.revision,
                 room: kc::Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         })
         .await

@@ -1776,6 +1776,7 @@ impl World {
                         registration,
                         room: Room::UNBOUNDED,
                     },
+                    replica_set: None,
                     now_ms: now,
                 };
                 self.send(
@@ -5183,6 +5184,7 @@ mod operator_record_overwrite {
                 registration,
                 room: Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         };
         let txns = prepared(&plane, &a, false, &g, |view| {
@@ -5345,6 +5347,7 @@ mod operator_record_overwrite {
                 registration,
                 room: Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         };
         let step = |plane: &mut Plane, w: &ClusterNodeId, txns: ControlPlaneResult<Vec<Txn>>| {
@@ -5685,6 +5688,7 @@ mod operator_record_overwrite {
                 registration: plane.reader().node(owner).expect("registered").revision,
                 room: Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         }
     }

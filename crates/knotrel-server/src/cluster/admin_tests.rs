@@ -7,16 +7,16 @@ use axum::http::{Request, StatusCode, header};
 use std::sync::Arc;
 
 use knotrel_cluster::{
-    ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, Epoch, GraphId,
-    LeaseTtl, MemoryClient, MemoryControlPlane, NewGraph, NodeRegistration, ReservationRequest,
-    Room, TenantId,
+    ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, Drain, Epoch, Fault,
+    GraphId, LeaseTtl, MemoryClient, MemoryControlPlane, NewGraph, NodeRegistration,
+    ReservationRequest, Room, TenantId,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use crate::auth::{Authentication, GatewayIdentity};
 use crate::migration::test_support::{Build, begin, create, keep_lease, node, node_built};
-use crate::scripted_plane::ScriptedPlane;
+use crate::scripted_plane::{ScriptedPlane, at_once};
 
 const G1: &str = "g_00000000-0000-4000-8000-000000000001";
 const G2: &str = "g_00000000-0000-4000-8000-000000000002";
@@ -143,6 +143,7 @@ async fn catalogue(client: &MemoryClient, graph: &str, tenant: TenantId, owner: 
                 registration,
                 room: Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         })
         .await
@@ -624,7 +625,12 @@ async fn control_plane_failures_of_a_move_request_are_told_apart() {
         ),
     ];
     for (error, status, code) in cases {
-        script.fail("request_move", error.clone(), 1);
+        let changed = matches!(
+            error,
+            ControlPlaneError::Conflict(Conflict::RevisionMismatch { .. })
+        );
+        let times = if changed { super::MOVE_ATTEMPTS } else { 1 };
+        script.fail("request_move", error.clone(), times);
         let (answered, body) = request_move(&n0.app, &id, "n1").await;
         assert_eq!(answered, status, "{error}: {body}");
         assert_eq!(body["code"], code, "{error}");
@@ -645,6 +651,187 @@ async fn control_plane_failures_of_a_move_request_are_told_apart() {
     script.fail("node", ControlPlaneError::Unavailable("scripted".into()), 1);
     let (status, body) = request_move(&n0.app, &id, "n1").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+}
+
+/// Registers `name` again as it is: a node does so whenever the capacity it
+/// advertises changes, and every registration has a new revision.
+fn renew_registration(client: &MemoryClient, name: &str) {
+    let before = at_once(client.node(node_id(name))).unwrap().unwrap();
+    let after = at_once(client.register_node(before.value)).unwrap();
+    assert!(after.revision > before.revision);
+}
+
+/// `n0` with a graph, on a scripted control plane, and `n1` to move it to.
+struct Moving {
+    n0: crate::migration::test_support::Node,
+    n1: crate::migration::test_support::Node,
+    script: Arc<ScriptedPlane>,
+    id: String,
+}
+
+impl Moving {
+    async fn new(plane: &MemoryControlPlane) -> Self {
+        let (n0, script) = scripted(plane, "n0").await;
+        let n1 = node(plane, "n1").await;
+        keep_lease(&n0);
+        let id = create(&n0, json!({"mode": "durable"})).await;
+        Self { n0, n1, script, id }
+    }
+
+    /// Renews the destination's registration before the next `times`
+    /// requests reach the control plane, that is after each was prepared.
+    fn renew_before_requests(&self, times: usize) {
+        for _ in 0..times {
+            let client = self.n1.client.clone();
+            self.script
+                .before("request_move", move || renew_registration(&client, "n1"));
+        }
+    }
+
+    /// The move requested, and how many reservations the destination holds.
+    async fn recorded(&self) -> (Option<String>, usize) {
+        let graph = GraphId::new(&self.id).unwrap();
+        let request = self.n1.client.move_request(graph).await.unwrap();
+        let held = self.n1.client.reservations(node_id("n1")).await.unwrap();
+        (
+            request.map(|request| request.value.source.to_string()),
+            held.len(),
+        )
+    }
+
+    /// The attempts refused because the registration had changed.
+    fn refused(&self) -> u64 {
+        self.n0
+            .cluster()
+            .telemetry()
+            .reservation_refusals("changed")
+    }
+}
+
+/// The race seen while measuring 1.9.0: the destination registers again
+/// between the reading and the request.
+#[tokio::test]
+async fn a_move_is_requested_again_when_the_destination_registers_meanwhile() {
+    for plane in [
+        MemoryControlPlane::new(),
+        MemoryControlPlane::with_layout2(),
+    ] {
+        let moving = Moving::new(&plane).await;
+        moving.renew_before_requests(super::MOVE_ATTEMPTS - 1);
+        let (status, body) = request_move(&moving.n0.app, &moving.id, "n1").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(moving.refused(), 2);
+        // One request, and one reservation for it.
+        assert_eq!(moving.recorded().await, (Some("n0".to_owned()), 1));
+    }
+}
+
+#[tokio::test]
+async fn a_move_is_refused_when_the_destination_keeps_registering() {
+    let moving = Moving::new(&MemoryControlPlane::new()).await;
+    moving.renew_before_requests(super::MOVE_ATTEMPTS);
+    let (status, body) = request_move(&moving.n0.app, &moving.id, "n1").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "move_refused");
+    assert!(body["message"].as_str().unwrap().contains("retry"));
+    assert_eq!(moving.refused(), 3);
+    assert_eq!(moving.recorded().await, (None, 0));
+}
+
+/// The second attempt goes by what is true then, not by the first reading.
+#[tokio::test]
+async fn a_move_requested_again_is_checked_again() {
+    let moving = Moving::new(&MemoryControlPlane::new()).await;
+    let client = moving.n1.client.clone();
+    moving.script.before("request_move", move || {
+        renew_registration(&client, "n1");
+        let drain = Drain {
+            node: node_id("n1"),
+            requested_at_ms: 0,
+            force: false,
+        };
+        at_once(client.mark_drain(drain)).unwrap();
+    });
+    let (status, body) = request_move(&moving.n0.app, &moving.id, "n1").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["message"].as_str().unwrap().contains("being drained"));
+    assert_eq!(moving.recorded().await, (None, 0));
+}
+
+/// The graph changes owner between the attempts: the request was not for the
+/// graph as the new owner holds it, so it is not sent again.
+#[tokio::test]
+async fn a_move_is_not_requested_again_from_another_owner() {
+    let plane = MemoryControlPlane::new();
+    let moving = Moving::new(&plane).await;
+    let n2 = node(&plane, "n2").await;
+    let graph = GraphId::new(&moving.id).unwrap();
+    let registered = n2.client.node(node_id("n2")).await.unwrap().unwrap();
+    let request = ClaimRequest {
+        graph: graph.clone(),
+        node: node_id("n2"),
+        lease: registered.value.lease,
+        expected_epoch: Epoch::new(1),
+    };
+    let client = n2.client.clone();
+    moving.script.before("request_move", move || {
+        renew_registration(&client, "n1");
+        at_once(client.release(request.graph.clone(), node_id("n0"), Epoch::new(1))).unwrap();
+        at_once(client.adopt(request, node_id("n0"))).unwrap();
+    });
+    let (status, body) = request_move(&moving.n0.app, &moving.id, "n1").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "move_refused");
+    assert_eq!(moving.recorded().await, (None, 0));
+    let entry = n2.client.graph(graph).await.unwrap().unwrap().value;
+    assert_eq!((entry.owner, entry.epoch), (node_id("n2"), Epoch::new(2)));
+}
+
+/// An attempt whose answer is lost may stand: it is the last one.
+#[tokio::test]
+async fn a_move_request_with_an_unknown_outcome_is_not_sent_again() {
+    let moving = Moving::new(&MemoryControlPlane::new()).await;
+    moving.renew_before_requests(1);
+    let client = moving.script.client();
+    let lose = move || client.inject(Fault::LostAnswer);
+    moving.script.before("request_move", lose);
+    let (third, sent) = std::sync::mpsc::channel();
+    let sentinel = move || third.send(()).unwrap();
+    moving.script.before("request_move", sentinel);
+    let (status, body) = request_move(&moving.n0.app, &moving.id, "n1").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "unavailable");
+    assert!(body["message"].as_str().unwrap().contains("read the graph"));
+    assert!(sent.try_recv().is_err(), "no third attempt");
+    // It was recorded, once.
+    assert_eq!(moving.recorded().await, (Some("n0".to_owned()), 1));
+}
+
+#[test]
+fn only_a_changed_registration_is_tried_again_and_not_for_long() {
+    use std::time::Duration;
+    let limit = Duration::from_secs(30);
+    let send_again = |error: ControlPlaneError, attempt, elapsed| {
+        super::send_again(&error, attempt, Duration::from_secs(elapsed), limit)
+    };
+    let changed = || ControlPlaneError::Conflict(Conflict::RevisionMismatch { current: None });
+    assert!(send_again(changed(), 1, 0));
+    assert!(send_again(changed(), super::MOVE_ATTEMPTS - 1, 14));
+    // Out of attempts, and out of time.
+    assert!(!send_again(changed(), super::MOVE_ATTEMPTS, 0));
+    assert!(!send_again(changed(), 1, 15));
+    for error in [
+        ControlPlaneError::OutcomeUnknown("lost".into()),
+        ControlPlaneError::Unavailable("refused".into()),
+        ControlPlaneError::Conflict(Conflict::NotInSync),
+        ControlPlaneError::Conflict(Conflict::MigrationOpen),
+        ControlPlaneError::Conflict(Conflict::NodeDraining),
+        ControlPlaneError::Conflict(Conflict::NotOwner {
+            owner: node_id("n2"),
+        }),
+    ] {
+        assert!(!send_again(error.clone(), 1, 0), "{error}");
+    }
 }
 
 #[tokio::test]

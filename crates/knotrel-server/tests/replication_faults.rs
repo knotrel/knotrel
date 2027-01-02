@@ -19,12 +19,14 @@
 mod checker;
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use checker::{Call, Operation, linearizable};
@@ -43,60 +45,154 @@ const PATIENCE: Duration = Duration::from_secs(90);
 
 /// A TCP proxy. While it is cut, bytes and new connections wait, as on a
 /// network that drops packets; once it is whole again they arrive late.
+///
+/// Its threads end when it is dropped: a test process runs hundreds of rounds,
+/// each with links of its own.
 struct Link {
     address: SocketAddr,
-    cut: Arc<AtomicBool>,
+    state: Arc<LinkState>,
+    listener: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct LinkState {
+    cut: AtomicBool,
+    /// Set when the link is dropped.
+    closed: AtomicBool,
+}
+
+/// How often a connection without traffic looks whether its link is closed.
+const LINK_POLL: Duration = Duration::from_millis(100);
+
+impl LinkState {
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Waits until the link is whole; `false` if it is closed instead.
+    fn wait_whole(&self) -> bool {
+        while self.cut.load(Ordering::SeqCst) && !self.closed() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        !self.closed()
+    }
+
+    /// Passes on what `from` sends, until either end or the link closes.
+    fn copy(&self, mut from: TcpStream, mut to: TcpStream) {
+        let _ = from.set_read_timeout(Some(LINK_POLL));
+        let mut buffer = [0; 1 << 16];
+        while !self.closed() {
+            match from.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if !self.wait_whole() || to.write_all(&buffer[..read]).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => match error.kind() {
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted => {}
+                    _ => break,
+                },
+            }
+        }
+        let _ = from.shutdown(std::net::Shutdown::Both);
+        let _ = to.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn connect(&self, client: TcpStream, target: SocketAddr) {
+        if !self.wait_whole() {
+            return;
+        }
+        let Ok(server) = TcpStream::connect(target) else {
+            return;
+        };
+        let (Ok(from), Ok(to)) = (client.try_clone(), server.try_clone()) else {
+            return;
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| self.copy(server, client));
+            self.copy(from, to);
+        });
+    }
 }
 
 impl Link {
     fn to(target: SocketAddr) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let cut = Arc::new(AtomicBool::new(false));
-        let state = Arc::clone(&cut);
-        // Ends with the test's process.
-        std::thread::spawn(move || {
-            for client in listener.incoming().filter_map(Result::ok) {
-                let cut = Arc::clone(&state);
-                std::thread::spawn(move || {
-                    wait_whole(&cut);
-                    let Ok(server) = TcpStream::connect(target) else {
-                        return;
-                    };
-                    let pairs = (client.try_clone(), server.try_clone());
-                    let (Ok(from), Ok(to)) = pairs else {
-                        return;
-                    };
-                    let back = Arc::clone(&cut);
-                    std::thread::spawn(move || copy(server, client, &back));
-                    copy(from, to, &cut);
-                });
-            }
+        let state = Arc::new(LinkState::default());
+        let shared = Arc::clone(&state);
+        let listener = std::thread::spawn(move || {
+            let state = &*shared;
+            // Leaving the scope waits for the connections.
+            std::thread::scope(|scope| {
+                for client in listener.incoming().filter_map(Result::ok) {
+                    if state.closed() {
+                        break;
+                    }
+                    scope.spawn(move || state.connect(client, target));
+                }
+            });
         });
-        Self { address, cut }
+        Self {
+            address,
+            state,
+            listener: Some(listener),
+        }
     }
 
     fn cut(&self, cut: bool) {
-        self.cut.store(cut, Ordering::SeqCst);
+        self.state.cut.store(cut, Ordering::SeqCst);
     }
 }
 
-fn wait_whole(cut: &AtomicBool) {
-    while cut.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn copy(mut from: TcpStream, mut to: TcpStream, cut: &AtomicBool) {
-    let mut buffer = [0; 1 << 16];
-    while let Ok(read @ 1..) = from.read(&mut buffer) {
-        wait_whole(cut);
-        if to.write_all(&buffer[..read]).is_err() {
-            break;
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.state.closed.store(true, Ordering::SeqCst);
+        // The listener looks at `closed` when a connection comes.
+        let woken = TcpStream::connect(self.address);
+        if let Some(listener) = self.listener.take().filter(|_| woken.is_ok()) {
+            let _ = listener.join();
         }
     }
-    let _ = from.shutdown(std::net::Shutdown::Both);
-    let _ = to.shutdown(std::net::Shutdown::Both);
+}
+
+/// Every round has twelve links: threads that outlive them add up to the
+/// system's limit for one process.
+#[test]
+fn a_dropped_link_leaves_no_thread_behind() {
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = target.local_addr().unwrap();
+    // Unused, whole with an open connection, cut with bytes that wait, and cut
+    // with a connection that waits.
+    for (connected, cut_before, cut_after) in [
+        (false, false, false),
+        (true, false, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let link = Link::to(address);
+        let state = Arc::clone(&link.state);
+        link.cut(cut_before);
+        let mut client = connected.then(|| TcpStream::connect(link.address).unwrap());
+        let mut server = None;
+        if let Some(client) = client.as_mut().filter(|_| !cut_before) {
+            client.write_all(b"through").unwrap();
+            let (mut accepted, _) = target.accept().unwrap();
+            let mut read = [0; 7];
+            accepted.read_exact(&mut read).unwrap();
+            assert_eq!(&read, b"through");
+            server = Some(accepted);
+        }
+        link.cut(cut_after);
+        if let Some(client) = &mut client {
+            client.write_all(b"late").unwrap();
+        }
+        // Both ends are still open.
+        drop(link);
+        assert_eq!(Arc::strong_count(&state), 1, "no thread has the state");
+        drop((client, server));
+    }
 }
 
 // ----- Processes ----------------------------------------------------------------
@@ -137,6 +233,37 @@ fn server() -> Command {
         command.env("LLVM_PROFILE_FILE", value);
     }
     command
+}
+
+/// The ports of the nodes: below those that Linux and macOS give to outgoing
+/// connections and to listeners on port 0. A port from there may be taken
+/// again before its node listens on it; a node goes on without its internal
+/// listener, so that only its replicas notice, once it leads.
+const PORTS: Range<u16> = 10_240..20_000;
+
+/// An address for a node, free now and not given before by this process, until
+/// all of [`PORTS`] are used.
+fn own_address() -> SocketAddr {
+    static GIVEN: AtomicU32 = AtomicU32::new(0);
+    let count = u32::from(PORTS.end - PORTS.start);
+    // Test processes that run at the same time start at different ports.
+    let first = std::process::id().wrapping_mul(997) % count;
+    for _ in 0..count {
+        let next = GIVEN.fetch_add(1, Ordering::SeqCst) % count;
+        let offset = u16::try_from((first + next) % count).unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], PORTS.start + offset));
+        if TcpListener::bind(address).is_ok() {
+            return address;
+        }
+    }
+    panic!("no free port in {PORTS:?}");
+}
+
+#[test]
+fn the_nodes_have_ports_of_their_own() {
+    let given: BTreeSet<_> = (0..600).map(|_| own_address().port()).collect();
+    assert_eq!(given.len(), 600);
+    assert!(given.iter().all(|port| PORTS.contains(port)));
 }
 
 struct Node {
@@ -360,6 +487,11 @@ impl Cluster {
                 node.ask("GET", "/ready", &Value::Null)
                     .filter(|(status, _)| *status == 200)
             });
+            until("the other nodes can reach a node", || {
+                let log = std::fs::read_to_string(&node.log).ok()?;
+                log.contains("internal listener for migrations")
+                    .then_some(())
+            });
         }
         let first = &cluster.nodes[0];
         cluster.graph = until("the graph is created", || {
@@ -436,11 +568,7 @@ impl Cluster {
         let args = ["provision", name, "--password-file", &file, "--public-key"];
         self.operator(&[&args[..], &[public]].concat()).unwrap();
 
-        let free = || {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap()
-        };
-        let (http, internal) = (free(), free());
+        let (http, internal) = (own_address(), own_address());
         let peers = Link::to(internal);
         let etcd: Vec<_> = self.etcd.endpoints.iter().map(|to| Link::to(*to)).collect();
         let endpoints: Vec<_> = etcd
@@ -508,14 +636,21 @@ impl Cluster {
 
     /// Makes node `to` the owner, as an operator does once the owner is lost.
     fn promote(&self, to: usize) {
-        let answer = self.promote_with(to, &["--yes"], false);
-        assert_eq!(answer["data_loss_possible"], false);
+        self.promote_with(to, &["--yes"], false);
     }
 
-    fn promote_with(&self, to: usize, consent: &[&str], accept_data_loss: bool) -> Value {
+    fn promote_with(&self, to: usize, consent: &[&str], accept_data_loss: bool) {
         let name = self.nodes[to].name.clone();
         let mut refusals = BTreeSet::new();
-        let answer = until("a promotion", || {
+        let mut asked = None;
+        until("a promotion", || {
+            // A request without an answer may have done it.
+            if let Some(epoch) = asked
+                && is_promoted(&self.seen(to)?, &name, epoch)
+            {
+                eprintln!("promote {name}: done by a request without an answer");
+                return Some(());
+            }
             let assigned = [&["assign-promotion", &self.graph, &name], consent].concat();
             let assigned = self.operator(&assigned);
             if let Err(reason) = assigned {
@@ -524,6 +659,7 @@ impl Cluster {
                 return None;
             }
             let epoch = self.seen(to)?["epoch"].clone();
+            asked = epoch.as_str()?.parse().ok();
             let body = json!({
                 "node": name,
                 "expected_epoch": epoch,
@@ -531,10 +667,9 @@ impl Cluster {
             });
             let (status, body) = self.nodes[to].ask("POST", &self.admin("/promote"), &body)?;
             eprintln!("promote {name}: {status} {body}");
-            (status == 200).then_some(body)
+            (status == 200).then(|| assert_eq!(body["data_loss_possible"], accept_data_loss))
         });
         eprintln!("refused before: {refusals:?}");
-        answer
     }
 
     /// Asks for a switchover from node `from` to node `to`.
@@ -560,10 +695,15 @@ impl Drop for Cluster {
         if std::thread::panicking() {
             for node in &self.nodes {
                 let log = std::fs::read_to_string(&node.log).unwrap_or_default();
-                let lines: Vec<_> = log.lines().collect();
+                // Thousands of requests that are tried again would hide the rest.
+                let (requests, others): (Vec<_>, Vec<_>) = log
+                    .lines()
+                    .partition(|line| line.contains("handled request"));
                 eprintln!("## the end of the log of {}", node.name);
-                for line in &lines[lines.len().saturating_sub(60)..] {
-                    eprintln!("{line}");
+                for (lines, last) in [(others, 200), (requests, 10)] {
+                    for line in &lines[lines.len().saturating_sub(last)..] {
+                        eprintln!("{line}");
+                    }
                 }
             }
         }
@@ -723,13 +863,56 @@ impl Clients {
     }
 }
 
-/// Runs `schedule` on a new cluster with a load, then checks the history.
-fn check(name: &str, replicas: u32, schedule: impl Fn(&mut Cluster, u64)) {
-    let rounds = std::env::var("TEST_REPLICATION_ROUNDS").map_or(1, |n| n.parse().unwrap());
-    for round in 0..rounds {
-        let Some(mut cluster) = Cluster::start(name, replicas, "in_sync") else {
+/// The rounds that `TEST_REPLICATION_ROUNDS` asks for, by default one.
+fn rounds(setting: Option<&str>) -> u64 {
+    let rounds = setting.map_or(1, |rounds| rounds.parse().expect("a number of rounds"));
+    assert!(rounds > 0, "at least one round");
+    rounds
+}
+
+/// Runs `round` on a new cluster in each round, and says when it has passed.
+/// Every schedule goes through here, so that none ignores the number of rounds.
+fn each_round(name: &str, replicas: u32, ack: &str, round: impl Fn(Cluster, u64)) {
+    let setting = std::env::var("TEST_REPLICATION_ROUNDS").ok();
+    let rounds = rounds(setting.as_deref());
+    for number in 0..rounds {
+        let Some(cluster) = Cluster::start(name, replicas, ack) else {
             return;
         };
+        round(cluster, number);
+        println!("{name}: round {} of {rounds} passed", number + 1);
+    }
+}
+
+#[test]
+fn the_number_of_rounds_is_read() {
+    assert_eq!(rounds(None), 1);
+    assert_eq!(rounds(Some("50")), 50);
+    for wrong in ["", "0", "-1", "many"] {
+        assert!(std::panic::catch_unwind(|| rounds(Some(wrong))).is_err());
+    }
+}
+
+/// A schedule that starts its cluster itself would run once, whatever
+/// `TEST_REPLICATION_ROUNDS` says.
+#[test]
+fn every_schedule_runs_in_rounds() {
+    let source = include_str!("replication_faults.rs");
+    let marker = concat!("#[ignore = ", "\"needs the three-member etcd");
+    let schedules: Vec<_> = source.split(marker).skip(1).collect();
+    assert_eq!(schedules.len(), 11);
+    for schedule in schedules {
+        let body = schedule.split("\n}\n").next().unwrap();
+        let name = body.lines().nth(1).unwrap();
+        let rounds = body.matches("    check(").count() + body.matches("    each_round(").count();
+        assert_eq!(rounds, 1, "{name}");
+        assert!(!body.contains("Cluster::start("), "{name}");
+    }
+}
+
+/// Runs `schedule` on a new cluster with a load, then checks the history.
+fn check(name: &str, replicas: u32, schedule: impl Fn(&mut Cluster, u64)) {
+    each_round(name, replicas, "in_sync", |mut cluster, round| {
         let clients = Clients::new(&cluster);
         std::thread::scope(|scope| {
             for _ in 0..WRITERS {
@@ -754,7 +937,26 @@ fn check(name: &str, replicas: u32, schedule: impl Fn(&mut Cluster, u64)) {
                 .find_map(|on| self::whole(&cluster, on, members))
                 .filter(|whole| *whole)
         });
-    }
+    });
+}
+
+/// Whether the graph, `seen` now, went to node `name` after `epoch`, when it
+/// had another owner.
+fn is_promoted(seen: &Value, name: &str, epoch: u64) -> bool {
+    let now = seen["epoch"].as_str().and_then(|now| now.parse().ok());
+    seen["owner"] == name && now.is_some_and(|now: u64| now > epoch)
+}
+
+#[test]
+fn a_promotion_without_an_answer_is_read_from_the_graph() {
+    let seen = |owner: &str, epoch: &str| json!({"owner": owner, "epoch": epoch});
+    assert!(is_promoted(&seen("n2", "2"), "n2", 1));
+    assert!(!is_promoted(&seen("n1", "1"), "n2", 1), "not yet");
+    assert!(!is_promoted(&seen("n3", "2"), "n2", 1), "another node");
+    assert!(
+        is_promoted(&seen("n2", "3"), "n2", 1),
+        "claimed again since"
+    );
 }
 
 /// Whether node `on` owns the graph with `members` copies in sync; `None` if
@@ -778,6 +980,71 @@ fn a_killed_owner_is_replaced_and_returns() {
         cluster.nodes[0].start();
         std::thread::sleep(Duration::from_secs(3));
     });
+}
+
+/// The node is killed while it creates graphs with replicas, a little later
+/// each time. The same request again always ends with one graph, which has its
+/// replicas and takes writes.
+#[test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+fn a_creation_with_replicas_is_all_or_nothing() {
+    each_round("creations", 1, "in_sync", |cluster, _| {
+        create_under_kills(cluster);
+    });
+}
+
+fn create_under_kills(mut cluster: Cluster) {
+    const KILLS: u32 = 6;
+    let body = json!({"mode": "durable", "replication": {"replicas": 1}}).to_string();
+    let address = cluster.nodes[0].http;
+    let mut created = BTreeSet::from([cluster.graph.clone()]);
+    let (mut answered, mut halfway) = (0, 0);
+    for round in 0..KILLS {
+        let key = format!("creation-{round}");
+        let create = || request(address, "POST", "/v1/graphs", &key, &body);
+        let first = std::thread::scope(|scope| {
+            let first = scope.spawn(create);
+            std::thread::sleep(Duration::from_millis(u64::from(20 * round)));
+            cluster.nodes[0].kill();
+            first.join().unwrap()
+        });
+        // No entry without its replicas, whatever was written.
+        let list = until("another node answers", || {
+            let (status, list) = cluster.nodes[1].ask("GET", "/v1/graphs", &Value::Null)?;
+            (status == 200).then_some(list)
+        });
+        let listed = list["graphs"].as_array().unwrap();
+        for graph in listed {
+            assert_eq!(graph["replication"]["replicas"], json!(1), "{graph}");
+        }
+        halfway += usize::from(first.is_none() && listed.len() > created.len());
+        cluster.nodes[0].start();
+        let graph = until("the graph is created", || {
+            create().filter(|answer| answer.status == 201)
+        });
+        assert_eq!(graph.body["replication"]["replicas"], json!(1));
+        let id = graph.body["id"].as_str().unwrap().to_owned();
+        if let Some(first) = first.filter(|answer| answer.status == 201) {
+            assert_eq!(first.body["id"], json!(id));
+            answered += 1;
+        }
+        let path = format!("/v1/graphs/{id}/operations");
+        let write = json!({"op": "link", "source": "1", "target": "2"});
+        until("the graph takes writes", || {
+            let (status, _) = cluster.nodes[0].ask("POST", &path, &write)?;
+            (status == 200).then_some(())
+        });
+        assert!(created.insert(id), "one graph for each key");
+    }
+    println!("creations: of {KILLS}, {answered} answered and {halfway} halfway at the kill");
+    let (_, list) = cluster.nodes[0]
+        .ask("GET", "/v1/graphs", &Value::Null)
+        .unwrap();
+    let listed = list["graphs"].as_array().unwrap().iter();
+    let listed: BTreeSet<_> = listed
+        .map(|graph| graph["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(listed, created);
 }
 
 /// The owner is paused for longer than its lease, and goes on after another
@@ -910,11 +1177,14 @@ fn an_owner_with_a_full_disk_acknowledges_nothing_more() {
 #[test]
 #[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
 fn at_level_leader_the_reported_loss_is_the_measured_one() {
+    each_round("level-leader", 1, "leader", |cluster, _| {
+        lose_writes_at_level_leader(cluster);
+    });
+}
+
+fn lose_writes_at_level_leader(mut cluster: Cluster) {
     const KEPT: u32 = 10;
     const LOST: u32 = 7;
-    let Some(mut cluster) = Cluster::start("level-leader", 1, "leader") else {
-        return;
-    };
     let to = usize::from(cluster.in_sync(0).unwrap().contains(&"n3".to_owned())) + 1;
     let operations = cluster.path("/operations");
     let write = |cluster: &Cluster, key: u32| {
@@ -930,11 +1200,10 @@ fn at_level_leader_the_reported_loss_is_the_measured_one() {
     (KEPT..KEPT + LOST).for_each(|key| write(&cluster, key));
     cluster.nodes[0].kill();
 
-    let answer = cluster.promote_with(to, &["--accept-data-loss", "--yes"], true);
+    cluster.promote_with(to, &["--accept-data-loss", "--yes"], true);
     // Not before: the answer that the link holds has the first of these
     // writes, and the replica would still take it.
     cluster.nodes[0].peers.cut(false);
-    assert_eq!(answer["data_loss_possible"], true);
     let queries: Vec<_> = (0..WRITES)
         .map(|key| {
             let (source, target) = ((2 * key).to_string(), (2 * key + 1).to_string());

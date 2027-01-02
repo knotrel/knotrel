@@ -222,7 +222,7 @@ pub(crate) async fn lead(
         .await
         .map_err(|error| error.to_string())?;
     cluster.leading().insert(graph.clone(), Arc::clone(&led));
-    cluster.leading().serve(&graph, &led);
+    cluster.leading().serve(cluster, &graph, &led);
     tracing::info!(
         graph_id = graph.as_str(),
         epoch = epoch.get(),
@@ -331,7 +331,7 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>) {
             }
         }
         drop(turn);
-        leading.serve(&graph, &led);
+        leading.serve(cluster, &graph, &led);
         let limited = Arc::clone(&led);
         let _ = tokio::task::spawn_blocking(move || limited.limit_retained()).await;
         // A write that no replica can confirm must not hold up a shutdown.
@@ -369,7 +369,7 @@ pub(super) async fn detach(cluster: &ClusterNode, graph: &GraphId, led: &Arc<Led
         return true;
     }
     // In doubt until now, perhaps: the leader's own log decides.
-    leading.serve(graph, led);
+    leading.serve(cluster, graph, led);
     let attached = Arc::clone(led);
     let detached = tokio::task::spawn_blocking(move || {
         attached

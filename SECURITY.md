@@ -10,14 +10,14 @@ Unreleased code on `main` is not a supported version.
 
 | Version  | Supported          |
 | -------- | ------------------ |
-| 1.8.x    | :white_check_mark: |
-| < 1.8    | :x:                |
+| 1.9.x    | :white_check_mark: |
+| < 1.9    | :x:                |
 
-When 1.0.0 is released, 1.0.x replaces 0.9.x and 0.9.x stops receiving fixes.
+When a new minor version is released, the previous one stops receiving fixes.
 
 ## Supported exposure
 
-Knotrel has no authentication, authorization or TLS of its own. It is
+By default Knotrel has no authentication, authorization or TLS. It is
 supported on loopback, on a network whose every host is trusted, or behind a
 gateway that provides TLS and access control. Exposure to untrusted clients is
 unsupported. Behavior that follows from this trust model (for example that any

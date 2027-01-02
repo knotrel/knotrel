@@ -5,8 +5,10 @@ approved the direction with option A for Q1 to Q5, then approved the
 decision with the formal invariants below. Issue:
 [#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#162](https://github.com/knotrel/knotrel/issues/162) (1.9.0) and
-[#412](https://github.com/knotrel/knotrel/issues/412) (1.10.0). Nothing in
-this ADR is implemented. On 2026-12-18 it was aligned with
+[#412](https://github.com/knotrel/knotrel/issues/412) (1.10.0).
+Implemented for 1.9.0 as amended by ADR 0056, except what it leaves to
+1.10.0: automatic failover, replica reads and rolling upgrades of replicated
+graphs. On 2026-12-18 it was aligned with
 [ADR 0045](0045-signed-handover-receipts.md), which replaces ADR 0037
 decision 4 (decision 9, INV-3), and with
 [ADR 0047](0047-operator-records-by-epoch.md) ([#435](https://github.com/knotrel/knotrel/pull/435)), which

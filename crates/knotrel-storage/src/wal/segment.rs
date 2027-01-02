@@ -169,6 +169,8 @@ pub(crate) struct SegmentReader<R> {
     segment: CommitPosition,
     /// The epoch in the header, in version 2; set by [`Self::header`].
     epoch: Option<u64>,
+    /// Whether the records may carry epochs: version 2.
+    epochs: bool,
 }
 
 impl<R: Read> SegmentReader<R> {
@@ -180,6 +182,27 @@ impl<R: Read> SegmentReader<R> {
             len,
             segment,
             epoch: None,
+            epochs: false,
+        }
+    }
+
+    /// Reads on from byte `offset`, where `reader` stands and a frame starts,
+    /// in a segment whose header was checked before; `epochs` if it is of
+    /// version 2.
+    pub(crate) fn resume(
+        reader: R,
+        offset: u64,
+        len: u64,
+        segment: CommitPosition,
+        epochs: bool,
+    ) -> Self {
+        Self {
+            reader,
+            pos: offset,
+            len,
+            segment,
+            epoch: None,
+            epochs,
         }
     }
 
@@ -282,6 +305,7 @@ impl<R: Read> SegmentReader<R> {
                 return Err(self.corrupt(0, CorruptKind::HeaderChecksum));
             }
             self.epoch = Some(u64::from_le_bytes(epoch));
+            self.epochs = true;
         }
         let mut base = [0u8; 8];
         base.copy_from_slice(&fixed[12..20]);
@@ -348,8 +372,8 @@ impl<R: Read> SegmentReader<R> {
         }
         // The checksum holds, so any defect below was written as such:
         // corruption, never a torn tail.
-        let record = parse_body(&body, after, self.epoch.is_some())
-            .map_err(|kind| self.corrupt(offset, kind))?;
+        let record =
+            parse_body(&body, after, self.epochs).map_err(|kind| self.corrupt(offset, kind))?;
         Ok(Next::Record { record, offset })
     }
 }

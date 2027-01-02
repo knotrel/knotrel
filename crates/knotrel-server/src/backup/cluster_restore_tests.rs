@@ -12,6 +12,7 @@ use knotrel_cluster::{
 use serde_json::{Value, json};
 
 use super::*;
+use crate::cluster::placement::Site;
 use crate::migration::recovery::Recovery;
 use crate::migration::requests::round;
 use crate::migration::test_support::{
@@ -230,7 +231,7 @@ async fn a_crash_during_a_restore_never_leaves_an_empty_graph() {
             let record = crate::cluster::encode_record(&handle.record(), restored.residency);
             let scope = crate::cluster::cluster_tenant(&tenant);
             cluster
-                .place(scope, graph(&id), record, None, 0, None)
+                .place(scope, graph(&id), record, None, 0, Site::Here(None))
                 .await
                 .unwrap();
         }

@@ -75,6 +75,11 @@ live in one external authority, an etcd v3 cluster
   `EtcdLayout2::check_write_role` lets a node find that the operator
   excluded it, and `EXCLUSION_WAIT` is the operator's wait after an
   exclusion.
+- `ReplicaSet`, `ReplicaSetChange` and `PromotionRequest` (new in 1.9, layout 2
+  only): the nodes that keep copies of a graph, which of them are in sync, and
+  the promotion of one of them to owner, which the operator assigns first.
+- `NodeInventory` and `CatalogRebuild` (new in 1.9): rebuilding the catalog on
+  a new etcd from what the nodes have on disk, after the old etcd was lost.
 - `DestinationMove`, `SourceMove` and `MigrationObserver`: the coordinator
   of a planned move. The destination opens the move, commits once its copy
   reaches the source's final position, and claims the next epoch only after

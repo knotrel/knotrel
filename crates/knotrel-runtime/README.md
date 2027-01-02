@@ -55,9 +55,11 @@ run several graphs without the HTTP server. Design:
   atomically on every change
   ([ADR 0022](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0022-persistent-catalog-and-idempotent-creation.md)).
 - **Durable graphs (new in 1.4).** A `DurableLog` appends and syncs each
-  write's record while the graph lock is held, before the write is
-  acknowledged; `Job::write_group` shares one sync among queued writes, and
-  `recover` rebuilds a graph from its newest checkpoint and the log
+  write's record before the write is acknowledged; `Job::write_group` shares
+  one sync among queued writes. New in 1.9: writes that can be planned in
+  advance are synced without the graph lock, so reads go on meanwhile
+  (`GroupCommit::plan_group`), and a `CommitGate` lets a commit wait for the
+  graph's copies on other nodes. `recover` rebuilds a graph from its newest checkpoint and the log
   ([ADR 0019](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0019-durable-writes.md)).
 - **Ownership fencing (new in 1.5, experimental).** For cluster mode,
   `Runtime::enable_fencing` binds the work on each created graph to its

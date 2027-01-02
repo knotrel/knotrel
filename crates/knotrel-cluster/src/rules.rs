@@ -349,6 +349,15 @@ pub(crate) fn create_graph(
     {
         return conflict(Conflict::TenantQuotaExceeded { limit });
     }
+    if let Some(set) = &request.replica_set {
+        set.validate(&request.owner)?;
+        if set.epoch != Epoch::ZERO {
+            return Err(ControlPlaneError::Invalid(
+                "a new graph's replica set is at epoch zero".to_owned(),
+            ));
+        }
+        check_new_replicas(view, set, None)?;
+    }
     let reservations = reserve(
         view,
         &request.owner,
@@ -379,7 +388,7 @@ pub(crate) fn create_graph(
         epoch: Epoch::ZERO,
         state: GraphState::Loading,
         created_at_ms: now,
-        replica_set: None,
+        replica_set: request.replica_set,
     };
     Ok(Plan::apply(
         vec![
@@ -723,6 +732,31 @@ pub(crate) fn claim(
 
 // ----- Replica sets -------------------------------------------------------------
 
+/// The replicas of `set` that `old` does not have may be added: each is a
+/// registered node that is not being drained, and not in sync yet.
+fn check_new_replicas(
+    view: &impl View,
+    set: &ReplicaSet,
+    old: Option<&ReplicaSet>,
+) -> ControlPlaneResult<()> {
+    let is_new = |node: &ClusterNodeId| old.is_none_or(|old| !old.replicas.contains(node));
+    for node in set.replicas.iter().filter(|node| is_new(node)) {
+        // ADR 0056 decision 4: a new replica has no complete copy yet.
+        if set.in_sync.contains(node) {
+            return Err(ControlPlaneError::Invalid(
+                "a new replica is not in sync yet".to_owned(),
+            ));
+        }
+        if view.node(node).is_none() {
+            return conflict(Conflict::NodeNotRegistered);
+        }
+        if view.drain(node).is_some() {
+            return conflict(Conflict::NodeDraining);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn set_replicas(
     view: &impl View,
     change: ReplicaSetChange,
@@ -736,7 +770,11 @@ pub(crate) fn set_replicas(
         }
     }
     let entry = entry(view, &change.graph)?;
-    if entry.value.state != GraphState::Active {
+    // A graph created with replicas is led, and its replicas join, also
+    // before its creation is confirmed.
+    let created_replicated =
+        entry.value.state == GraphState::Loading && entry.value.replica_set.is_some();
+    if entry.value.state != GraphState::Active && !created_replicated {
         return conflict(Conflict::GraphState {
             state: entry.value.state,
         });
@@ -779,21 +817,7 @@ pub(crate) fn set_replicas(
                 });
             }
         }
-        let is_new = |node: &ClusterNodeId| old.is_none_or(|old| !old.replicas.contains(node));
-        for node in set.replicas.iter().filter(|node| is_new(node)) {
-            // ADR 0056 decision 4: a new replica has no complete copy yet.
-            if set.in_sync.contains(node) {
-                return Err(ControlPlaneError::Invalid(
-                    "a new replica is not in sync yet".to_owned(),
-                ));
-            }
-            if view.node(node).is_none() {
-                return conflict(Conflict::NodeNotRegistered);
-            }
-            if view.drain(node).is_some() {
-                return conflict(Conflict::NodeDraining);
-            }
-        }
+        check_new_replicas(view, set, old)?;
     }
     let mut value = entry.value.clone();
     value.replica_set = change.set;

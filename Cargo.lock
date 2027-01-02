@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "knotrel-client"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "knotrel-cluster"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "knotrel-core"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "fixedbitset",
  "rustc-hash",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "knotrel-runtime"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "getrandom 0.4.4",
  "knotrel-core",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "knotrel-server"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "axum",
  "bytes",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "knotrel-storage"
-version = "1.8.0"
+version = "1.9.0"
 
 [[package]]
 name = "lazy_static"

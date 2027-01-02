@@ -55,6 +55,9 @@ const MAX_BODY: usize = 1 << 20;
 /// How old the registrations may be that a certificate is checked against.
 const REGISTRATIONS_FOR: Duration = Duration::from_secs(1);
 
+/// How often a creation checks whether its graph is led.
+const LED_EVERY: Duration = Duration::from_millis(10);
+
 /// The replicated graphs that this node leads.
 #[derive(Debug, Default)]
 pub(crate) struct Leading {
@@ -83,7 +86,9 @@ pub(crate) struct Leading {
 /// A claimed graph that waits to be led ([`super::members`]).
 #[derive(Debug, Default, Clone, Copy)]
 struct Claimed {
-    /// `None` while the claim is on its way.
+    /// Whether another claim is on its way, or was: a refusal is not noted.
+    coming: bool,
+    /// The last claim that this node got and does not lead yet.
     epoch: Option<Epoch>,
     /// Whether leading it failed.
     failed: bool,
@@ -94,10 +99,11 @@ struct Claimed {
 
 impl Leading {
     /// Withholds `graph`, which has replicas, before this node claims it:
-    /// it answers nothing until it is led in the new epoch.
+    /// it answers nothing until it is led in the new epoch. A claim that this
+    /// node has already stays: this one may be refused because of it.
     pub(crate) fn withhold(&self, graph: &GraphId, handle: &GraphHandle<GraphState>) {
         let mut claims = self.claims.lock();
-        claims.insert(graph.clone(), Claimed::default());
+        claims.entry(graph.clone()).or_default().coming = true;
         handle.withhold(true);
     }
 
@@ -110,12 +116,26 @@ impl Leading {
         known: Option<CommitPosition>,
     ) {
         let claimed = Claimed {
+            coming: false,
             epoch: Some(epoch),
             failed: false,
             known,
         };
         self.claims.lock().insert(graph.clone(), claimed);
         self.news.notify_one();
+    }
+
+    /// Notes that a withheld graph was not created here.
+    pub(crate) fn not_created(&self, graph: &GraphId) {
+        self.claims.lock().remove(graph);
+    }
+
+    /// Waits, at most `wait`, until this node leads `graph`, which it claimed.
+    pub(crate) async fn is_led(&self, graph: &GraphId, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        while self.is_waiting(graph) && Instant::now() < deadline {
+            tokio::time::sleep(LED_EVERY).await;
+        }
     }
 
     /// The claimed graphs to lead, with the epoch of the claim and the commit
@@ -136,8 +156,12 @@ impl Leading {
     /// Notes that nothing is left to do for the claim of `epoch`.
     pub(super) fn settled(&self, graph: &GraphId, epoch: Epoch) {
         let mut claims = self.claims.lock();
-        if claims.get(graph).is_some_and(|c| c.epoch == Some(epoch)) {
-            claims.remove(graph);
+        if let Some(claimed) = claims.get_mut(graph).filter(|c| c.epoch == Some(epoch)) {
+            if claimed.coming {
+                claimed.epoch = None;
+            } else {
+                claims.remove(graph);
+            }
         }
     }
 
@@ -151,11 +175,28 @@ impl Leading {
 
     /// Serves `graph` if its whole log is committed, unless a later claim is
     /// on its way.
-    pub(super) fn serve(&self, graph: &GraphId, led: &Led) {
-        let claims = self.claims.lock();
+    ///
+    /// While this node holds the claim that `led` commits under, with a valid
+    /// lease, the control plane refuses any other claim: one on its way does
+    /// not count then. It cannot be granted later either: it is asked for
+    /// under the lease that was valid before [`Self::withhold`], so it ends
+    /// with the claim of `led`, and a claim under the next lease withholds the
+    /// graph again.
+    pub(super) fn serve(&self, cluster: &ClusterNode, graph: &GraphId, led: &Led) {
+        let mut claims = self.claims.lock();
+        let epoch = Some(led.commits.epoch());
+        if let Some(claimed) = claims.get_mut(graph)
+            && claimed.coming
+            && leads(cluster, led)
+        {
+            claimed.coming = false;
+            if claimed.epoch.is_none() {
+                claims.remove(graph);
+            }
+        }
         let later = claims
             .get(graph)
-            .is_some_and(|claimed| claimed.epoch != Some(led.commits.epoch()));
+            .is_some_and(|claimed| claimed.coming || claimed.epoch != epoch);
         if !later && !led.commits.has_ended() && !led.commits.in_doubt() {
             led.handle.withhold(false);
         }
@@ -231,7 +272,12 @@ impl Leading {
             let accepts = u64::from(status.accepts_writes);
             counts.accepting += accepts;
             counts.refusing += 1 - accepts;
-            for node in &led.replicas.lock().nodes {
+            let replicas = led.replicas.lock();
+            let behind = led.commits.behind(&replicas.nodes);
+            counts.furthest.records = counts.furthest.records.max(behind.records);
+            counts.furthest.time = counts.furthest.time.max(behind.time);
+            counts.blocked += u64::from(led.commits.is_blocked());
+            for node in &replicas.nodes {
                 let member = u64::from(status.in_sync.contains(node));
                 counts.in_sync += member;
                 counts.behind += 1 - member;
@@ -302,6 +348,11 @@ pub(crate) struct Counts {
     pub(crate) refusing: u64,
     pub(crate) in_sync: u64,
     pub(crate) behind: u64,
+    /// The replica that is furthest behind, by records and by time.
+    pub(crate) furthest: super::commit::Behind,
+    /// The graphs with a write that waits for its commit with too few nodes in
+    /// sync.
+    pub(crate) blocked: u64,
 }
 
 impl std::fmt::Debug for Led {

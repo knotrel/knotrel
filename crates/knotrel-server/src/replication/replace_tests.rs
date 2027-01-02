@@ -72,11 +72,10 @@ async fn nothing_of_a_graph_stays_on_its_drained_leader() {
         let entry = nodes.plane.connect().graph(nodes.graph()).await;
         let entry = entry.unwrap().unwrap().value;
         let set = entry.replica_set.unwrap();
-        entry.owner == n("n2")
-            && set.replicas == names(&["n3"])
-            && set.in_sync == names(&["n2", "n3"])
+        entry.owner == n("n2") && set.replicas == names(&["n3"])
     })
     .await;
+    nodes.members_are(&["n2", "n3"]).await;
     link(nodes.n2.node(), &nodes.id, 30).await;
     let answer = read(&nodes, nodes.n2.node(), 20).await;
     assert_eq!(answer, (StatusCode::OK, json!(true)));

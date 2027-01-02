@@ -149,6 +149,30 @@ async fn a_promotion_that_cannot_be_is_refused_and_the_replica_goes_on() {
     nodes.members_are(&["n1", "n2"]).await;
 }
 
+/// No replica could follow the graph on such a node: at `in_sync` it would take
+/// no writes, and would not know whether its last records are committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_without_its_internal_listener_is_not_promoted() {
+    let mut nodes = replicated(IN_SYNC).await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    let (_, epoch) = set_and_epoch(&nodes).await;
+    nodes.n1.crash().await;
+    let n2 = nodes.n2.node();
+    n2.cluster().listens_internally(false);
+    let (status, body) = promote(&nodes, n2, ask("n2", epoch)).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (CONFLICT, &json!("promotion_refused"))
+    );
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("internal listener"), "{message}");
+    assert_eq!(set_and_epoch(&nodes).await.1, epoch, "nothing was changed");
+
+    n2.cluster().listens_internally(true);
+    let (status, body) = promote(&nodes, n2, ask("n2", epoch)).await;
+    assert_eq!(status, OK, "{body}");
+}
+
 /// At level `leader` a replica may lack acknowledged writes, so it takes the
 /// operator's consent. The new leader's own log decides from then on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -287,11 +311,8 @@ async fn an_old_leader_that_still_runs_becomes_a_replica() {
     let nodes = replicated(IN_SYNC).await;
     link(nodes.n1.node(), &nodes.id, 20).await;
     promote_at_once(&nodes, &nodes.n2, "n2").await;
-    let both = async || {
-        let (set, _) = set_and_epoch(&nodes).await;
-        set.replicas == names(&["n1"]) && set.in_sync == names(&["n1", "n2"])
-    };
-    eventually(both).await;
+    eventually(async || set_and_epoch(&nodes).await.0.replicas == names(&["n1"])).await;
+    nodes.members_are(&["n1", "n2"]).await;
     eventually(async || nodes.n1.node().cluster().copies().is_empty()).await;
     link(nodes.n2.node(), &nodes.id, 30).await;
     assert_eq!(read(&nodes, nodes.n2.node(), 20).await, (OK, json!(true)));
@@ -366,7 +387,7 @@ async fn a_replica_ahead_of_the_new_leader_starts_again() {
     let promoted = async || promote(&nodes, n3.node(), consent.clone()).await.0 == OK;
     eventually(promoted).await;
 
-    nodes.members_are(&["n2", "n3"]).await;
+    nodes.members_on(n3.node(), &["n2", "n3"]).await;
     let n2 = nodes.n2.node();
     assert_eq!(n2.cluster().telemetry().writes_lost(), 1);
     let aside = set_aside(n2).await;

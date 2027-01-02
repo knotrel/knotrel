@@ -56,7 +56,8 @@ const COPY_TIMEOUT: Duration = Duration::from_secs(600);
 /// [`CHUNK_BYTES`].
 const MAX_ANSWER: usize = (CHUNK_BYTES + DEFAULT_MAX_RECORD_BYTES as u64 + (1 << 20)) as usize;
 
-/// The pauses after failures in a row: the first, doubled up to the last.
+/// The pauses after failures in a row with one leader: the first, doubled up to
+/// the last.
 const PAUSES: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(5));
 
 /// How often the tasks notice that the node is gone, and the pause before the
@@ -313,6 +314,7 @@ impl Task {
 
     async fn run(mut self) {
         let mut pause = PAUSES.0;
+        let mut led = None;
         loop {
             let told = self.told.borrow_and_update().clone();
             // Closed: the node stops.
@@ -346,6 +348,11 @@ impl Task {
                     }
                 },
             };
+            // The failures of a lost leader say nothing of the next one.
+            let leads = Some((entry.owner.clone(), entry.epoch));
+            if led != leads {
+                (led, pause) = (leads, PAUSES.0);
+            }
             if let Some(request) = self.context.leading.promotions.take(&self.graph) {
                 self.promote(request).await;
                 continue;
@@ -361,7 +368,7 @@ impl Task {
                 Err(Failure::Retry(reason)) => {
                     // An answer may still be on its way.
                     self.channel = None;
-                    if self.is_interrupted() {
+                    if self.is_interrupted() || !led_by(&self.told.borrow(), &entry) {
                         continue;
                     }
                     tracing::warn!(
@@ -673,7 +680,7 @@ impl Task {
 
     /// One fetch, after what it needs: a connection and a copy.
     async fn step(&mut self, entry: &CatalogEntry) -> Result<(), Failure> {
-        self.connect(&entry.owner).await?;
+        self.connect(entry).await?;
         if self.follower.is_none()
             && !self.open(entry).await?
             && !(self.take_back(entry).await? && self.open(entry).await?)
@@ -687,7 +694,7 @@ impl Task {
         // Back before the answer: an error keeps the graph in memory.
         self.follower = Some(follower);
         let body = json(&FetchBody::new(&fetch, commit, applied));
-        let answer = self.send(FETCH_ROUTE, body, MAX_ANSWER, WAIT + TIMEOUT);
+        let answer = self.send(entry, FETCH_ROUTE, body, MAX_ANSWER, WAIT + TIMEOUT);
         let answer = answer.await?;
         let mut follower = self.follower.take().ok_or_else(|| retry("no copy"))?;
         let tenant = entry.tenant.name().map(str::to_owned);
@@ -779,7 +786,8 @@ impl Task {
 
     /// Connects to the graph's leader, unless a connection to it with the
     /// current certificates is open.
-    async fn connect(&mut self, leader: &ClusterNodeId) -> Result<(), Failure> {
+    async fn connect(&mut self, entry: &CatalogEntry) -> Result<(), Failure> {
+        let leader = &entry.owner;
         if let Some((node, channel)) = &self.channel
             && node == leader
             && channel.is_current()
@@ -797,15 +805,18 @@ impl Task {
             let peer = client.peer(leader, &registration.value.internal_url);
             client.open(&peer.map_err(retry)?).await.map_err(retry)
         });
-        let opened = unless_asked(&self.context.leading, &self.graph, self.end(), opened).await?;
+        let opened = unless_asked(&self.context.leading, &self.graph, self.end(), opened);
+        let opened = while_led(self.told.clone(), entry, opened).await??;
         let channel = opened.map_err(|_| retry("no connection in time"))??;
         self.channel = Some((leader.clone(), channel));
         Ok(())
     }
 
-    /// Sends one request to the leader; the body of a successful answer.
+    /// Sends one request to the leader that `entry` names; the body of a
+    /// successful answer. Gives it up once the catalog names another leader.
     async fn send(
         &mut self,
+        entry: &CatalogEntry,
         route: &str,
         body: Bytes,
         limit: usize,
@@ -820,7 +831,8 @@ impl Task {
         let headers = [("content-type", "application/json")];
         let answer = channel.send("POST", &path, &headers, body, limit);
         let answer = tokio::time::timeout(timeout, answer);
-        let answer = unless_asked(&leading, &self.graph, end, answer).await?;
+        let answer = unless_asked(&leading, &self.graph, end, answer);
+        let answer = while_led(self.told.clone(), entry, answer).await??;
         let (status, body) = answer
             .map_err(|_| retry("no answer in time"))?
             .map_err(retry)?;
@@ -907,7 +919,7 @@ impl Task {
         let id = new_copy_id().map_err(retry)?;
         let body = json(&CopyBody::new(&self.context.node, entry.epoch, id));
         let answer = self
-            .send(COPY_ROUTE, body, usize::MAX, COPY_TIMEOUT)
+            .send(entry, COPY_ROUTE, body, usize::MAX, COPY_TIMEOUT)
             .await?;
         let (old, dir, graph) = (self.follower.take(), self.dir(), self.graph.clone());
         let received = blocking(move || {
@@ -1038,6 +1050,28 @@ async fn unless_asked<T>(
     }
 }
 
+/// Whether `told` still names the leader of `entry`.
+fn led_by(told: &Told, entry: &CatalogEntry) -> bool {
+    let leads = |now: &CatalogEntry| (&now.owner, now.epoch) == (&entry.owner, entry.epoch);
+    matches!(told, Told::Follow(now) if leads(now))
+}
+
+/// Waits for `work`, a request to the leader of `entry`, or gives it up once
+/// the graph has another: the old one may keep the request, or be gone.
+async fn while_led<T>(
+    mut told: watch::Receiver<Told>,
+    entry: &CatalogEntry,
+    work: impl Future<Output = T>,
+) -> Result<T, Failure> {
+    tokio::select! {
+        biased;
+        done = work => Ok(done),
+        _ = told.wait_for(|told| !led_by(told, entry)) => {
+            Err(retry("another node leads the graph now"))
+        }
+    }
+}
+
 /// Forgets, after a restart, that the replica of `graph` below `root` was about
 /// to take it over from the leader at `epoch`: that move was aborted.
 pub(crate) fn forget_switchover(root: &Path, graph: &str, epoch: Epoch) {
@@ -1050,4 +1084,45 @@ pub(super) async fn blocking<T: Send + 'static>(
 ) -> Result<T, String> {
     let done = tokio::task::spawn_blocking(work).await;
     done.map_err(|_| "the task stopped unexpectedly".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(owner: &str, epoch: u64) -> CatalogEntry {
+        CatalogEntry {
+            graph: GraphId::new("g_00000000-0000-4000-8000-000000000001").unwrap(),
+            tenant: knotrel_cluster::TenantId::local_default(),
+            record: String::new(),
+            owner: ClusterNodeId::new(owner).unwrap(),
+            epoch: Epoch::new(epoch),
+            state: knotrel_cluster::GraphState::Active,
+            created_at_ms: 0,
+            replica_set: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_is_given_up_once_another_node_leads() {
+        let old = entry("n1", 2);
+        let follow = |entry: &CatalogEntry| Told::Follow(Arc::new(entry.clone()));
+        for next in [
+            follow(&entry("n2", 2)),
+            follow(&entry("n1", 3)),
+            Told::Delete,
+        ] {
+            let (tell, told) = watch::channel(follow(&old));
+            // Answered: whatever is told later.
+            let answered = while_led(told.clone(), &old, async { 7 }).await;
+            assert_eq!(answered.ok(), Some(7));
+            let mut waiting = Box::pin(while_led(told, &old, std::future::pending::<()>()));
+            // A change of the same leader's entry, such as of its replicas.
+            tell.send_replace(follow(&old));
+            let still = tokio::time::timeout(Duration::from_millis(20), &mut waiting).await;
+            assert!(still.is_err());
+            tell.send_replace(next);
+            assert!(matches!(waiting.await, Err(Failure::Retry(_))));
+        }
+    }
 }

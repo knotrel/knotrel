@@ -128,6 +128,7 @@ fn new_graph(id: &GraphId, owner: &Node) -> NewGraph {
         creation: None,
         tenant_max_graphs: None,
         reservation: unbounded(owner),
+        replica_set: None,
         now_ms: NOW,
     }
 }
@@ -2143,6 +2144,15 @@ fn layout_1_holds_no_replica_set() {
         Conflict::ReplicationUnsupported
     );
     assert_eq!(entry(&a.cp, &g).value.replica_set, None);
+    let id = GraphId::new("g2").unwrap();
+    let created = NewGraph {
+        replica_set: replicated_by(&a, &g, &b, false).set,
+        ..new_graph(&id, &a)
+    };
+    assert_eq!(
+        conflict_of(ready(a.cp.create_graph(created))),
+        Conflict::ReplicationUnsupported
+    );
 }
 
 /// The leader is lost with its lease; the replica in sync takes the graph,

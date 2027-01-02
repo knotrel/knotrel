@@ -6,8 +6,9 @@ leader, and asked for a matrix of memory and tolerated failures per copy
 count and level (decision 10). Every proposed timeout and limit is an
 initial value to check in qualification. Issue:
 [#403](https://github.com/knotrel/knotrel/issues/403), design for
-[#162](https://github.com/knotrel/knotrel/issues/162). Nothing in this ADR
-is implemented.
+[#162](https://github.com/knotrel/knotrel/issues/162). Implemented
+for 1.9.0 as amended by ADR 0056, except that a move to a node without a
+replica is refused instead of adding the replica first.
 
 Amended on 2026-12-29 by
 [ADR 0056](0056-replicated-commits-and-the-turn.md): a member that needs a new copy leaves the in-sync set

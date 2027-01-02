@@ -7,8 +7,8 @@ choice for `leader`, and asked for separate durability and availability
 guarantees and a stated enforcement of the loss bound (decisions 1, 5
 and 6). Issue: [#403](https://github.com/knotrel/knotrel/issues/403),
 design for [#162](https://github.com/knotrel/knotrel/issues/162) and
-[#412](https://github.com/knotrel/knotrel/issues/412). Nothing in this ADR
-is implemented.
+[#412](https://github.com/knotrel/knotrel/issues/412). Implemented
+for 1.9.0 as amended by ADR 0056, with manual promotion only.
 
 Amended on 2026-12-29 by
 [ADR 0056](0056-replicated-commits-and-the-turn.md): the leader does not hold the write lock until the commit

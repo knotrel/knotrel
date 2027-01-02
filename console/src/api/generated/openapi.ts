@@ -555,6 +555,11 @@ export interface paths {
      *     drained (`POST /v1/cluster/nodes/{node}/drain`): a draining node places persisted graphs
      *     on other nodes, and answers 503 `graph_owner_unavailable` for other graphs, or when no
      *     other node has room.
+     *
+     *     **Replicas** (cluster mode, experimental, new in 1.9). With `replication`, a `durable`
+     *     graph is created with its replicas, on the receiving node, or not at all. At `in_sync`,
+     *     writes answer 503 `replication_unavailable` until enough replicas have joined, moments
+     *     later.
      */
     post: operations['create_graph'];
     delete?: never;
@@ -1628,6 +1633,10 @@ export interface paths {
      *     Only `durable` graphs and `external`/`snapshot` graphs move (`movable`). The destination
      *     checks its memory budget when it takes the graph over.
      *
+     *     If the destination's registration changes while the request is being recorded, the server
+     *     reads the cluster again and repeats the request, at most three attempts in all. It never
+     *     repeats one whose outcome is unknown.
+     *
      *     New in 1.9: a replicated graph moves only to a node whose replica of it is in sync. Nothing
      *     is copied, and the old owner keeps a replica.
      */
@@ -1968,6 +1977,13 @@ export interface components {
        * @enum {string}
        */
       residency?: 'resident' | 'bounded';
+      /** @description Cluster mode, experimental, new in 1.9. The replicas that a `durable` graph is created with. `null` or `replicas` 0 is the same as leaving it out. It can be changed later with `PATCH /v1/graphs/{graph_id}`. */
+      replication?: {
+        replicas?: number | null;
+        /** @enum {string|null} */
+        ack?: 'in_sync' | 'leader' | null;
+        min_in_sync?: number | null;
+      } | null;
     };
     /** @description JSON Merge Patch (RFC 7396) of the descriptive fields. */
     GraphPatchRequest: {
@@ -2695,6 +2711,8 @@ export interface components {
        *     - `excluded` (new in 1.8, only on control-plane layout 2): the operator excluded
        *       this node (etcd revoked its write role); it serves and writes nothing until it
        *       is restarted after being admitted again, and `/ready` answers 503.
+       *     - `internal_listener` (new in 1.9): the node's internal listener is not open, so other
+       *       nodes can neither copy its graphs nor follow them as replicas.
        */
       reasons: string[];
     };
@@ -3941,9 +3959,10 @@ export interface operations {
        * @description The node does not serve its graphs now. `status` is the state `/ready` reports when
        *     `/ready` is not ready, and otherwise the first cluster reason. `reasons` lists every
        *     cluster reason that holds, in order: `no_lease`, `etcd_unreachable`, `claiming`,
-       *     `cutover_stuck`, `excluded` (new in 1.8). Treat any other value as not ready: reasons
-       *     may be added. A node stopped because etcd authentication was turned off unexpectedly,
-       *     or excluded from control-plane layout 2, answers `unavailable`, as `/ready` does.
+       *     `cutover_stuck`, `excluded` (new in 1.8), `internal_listener` (new in 1.9). Treat any
+       *     other value as not ready: reasons may be added. A node stopped because etcd
+       *     authentication was turned off unexpectedly, or excluded from control-plane layout 2,
+       *     answers `unavailable`, as `/ready` does.
        */
       503: {
         headers: {
@@ -5304,7 +5323,7 @@ export interface operations {
       401: components['responses']['Unauthenticated'];
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
-      /** @description The tenant's graph quota or the server's `KNOTREL_MAX_GRAPHS` is reached (`graph_quota_exceeded`); the tenant's creation window is full (`idempotency_window_full`); persistence `snapshot`, or a `durable` graph, without `KNOTREL_DATA_DIR` (`persistence_unavailable`). With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `graph_too_large`, the new graph alone exceeds a memory budget, or `memory_budget_exceeded`, the graph's or tenant's budget has no room; nothing is changed. */
+      /** @description The tenant's graph quota or the server's `KNOTREL_MAX_GRAPHS` is reached (`graph_quota_exceeded`); the tenant's creation window is full (`idempotency_window_full`); persistence `snapshot`, or a `durable` graph, without `KNOTREL_DATA_DIR` (`persistence_unavailable`). With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `graph_too_large`, the new graph alone exceeds a memory budget, or `memory_budget_exceeded`, the graph's or tenant's budget has no room; nothing is changed. Only with `replication`, new in 1.9, and nothing was created: `mode_conflict` (the graph is not durable), `replication_unsupported`, `replication_requires_mutual_tls` or `replication_no_placement`, as for `PATCH /v1/graphs/{graph_id}`. */
       409: {
         headers: {
           [name: string]: unknown;
@@ -7552,7 +7571,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
-      /** @description The promotion is refused (`promotion_refused`); the message says why: the owner still holds the graph, the graph is not at `expected_epoch`, this node is not the one named or has no complete replica, the replica may lack acknowledged writes, or the cluster changed meanwhile. `promotion_not_assigned`: the operator has not assigned this promotion to this node. Nothing was changed. */
+      /** @description The promotion is refused (`promotion_refused`); the message says why: the owner still holds the graph, the graph is not at `expected_epoch`, this node is not the one named or has no complete replica, its internal listener is not open, the replica may lack acknowledged writes, or the cluster changed meanwhile. `promotion_not_assigned`: the operator has not assigned this promotion to this node. Nothing was changed. */
       409: {
         headers: {
           [name: string]: unknown;

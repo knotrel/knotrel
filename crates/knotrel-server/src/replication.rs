@@ -39,6 +39,8 @@ pub(crate) mod wire;
 #[cfg(test)]
 mod checker;
 #[cfg(test)]
+mod creation_tests;
+#[cfg(test)]
 mod lost_leader_tests;
 #[cfg(test)]
 mod members_tests;

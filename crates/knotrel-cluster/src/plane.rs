@@ -189,6 +189,12 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     ///   for a new key when the tenant's window is full;
     /// - [`Conflict::GraphExists`](crate::Conflict::GraphExists) if the
     ///   identifier is catalogued;
+    /// - with a `replica_set`:
+    ///   [`Conflict::ReplicationUnsupported`](crate::Conflict::ReplicationUnsupported)
+    ///   on control-plane layout 1, and
+    ///   [`Conflict::NodeNotRegistered`](crate::Conflict::NodeNotRegistered)
+    ///   or [`Conflict::NodeDraining`](crate::Conflict::NodeDraining) for a
+    ///   replica;
     /// - [`Conflict::TenantQuotaExceeded`](crate::Conflict::TenantQuotaExceeded)
     ///   if the tenant already has `tenant_max_graphs` graphs;
     /// - [`Conflict::NodeNotRegistered`](crate::Conflict::NodeNotRegistered)

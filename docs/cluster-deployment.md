@@ -934,8 +934,9 @@ Restart one node at a time:
    `no_lease` until it has joined (after a crash, until the old lease has
    expired), `claiming` while it completes its moves and claims its graphs,
    `etcd_unreachable` while it cannot reach etcd, `cutover_stuck` while a
-   move from it is stuck in its write cutover, and `excluded` once the
-   operator excluded it from [layout 2](#control-plane-layout-2).
+   move from it is stuck in its write cutover, `excluded` once the
+   operator excluded it from [layout 2](#control-plane-layout-2), and
+   `internal_listener` while it cannot open its internal listener.
 
    ```sh
    until curl -fsS http://n1.example:8080/ready/cluster; do sleep 1; done
@@ -1216,8 +1217,11 @@ curl -X PATCH http://n1.example:8080/v1/graphs/<graph_id> \
   -H 'content-type: application/json' -d '{"replication":{"replicas":1}}'
 ```
 
-A new graph is loaded first and replicated afterwards. The members of
-`replication`, and what the graph answers while its replicas are away, are in
+An empty graph can also be created with its replicas: put the same `replication`
+in the body of `POST /v1/graphs`, with `"mode":"durable"`. The graph is then
+created with them or not at all. A graph that you import in bulk is loaded first
+and replicated afterwards. The members of `replication`, and what the graph
+answers while its replicas are away, are in
 [Replicating a graph](http-api.md#replicating-a-graph-cluster-mode-experimental-new-in-19).
 
 | `replicas` | `ack` | A replica is lost | The owner is lost |
@@ -1267,7 +1271,9 @@ the owner: the graph waits for that node, or for the
 
 ### What to watch
 
-`knotrel_cluster_replicated_graphs`, `knotrel_cluster_graph_replicas` and
+`knotrel_cluster_replicated_graphs`, `knotrel_cluster_graph_replicas`,
+`knotrel_cluster_replica_lag_records`, `knotrel_cluster_replica_lag_seconds`,
+`knotrel_cluster_blocked_commits` and
 `knotrel_cluster_lost_acknowledged_writes_total`
 ([observability contract](observability-contract.md#27-cluster-metrics-experimental-new-in-18)),
 with their [suggested alerts](alerting.md#cluster-mode).

@@ -3,10 +3,10 @@
 Status: Accepted on 2026-12-29 for
 [#162](https://github.com/knotrel/knotrel/issues/162), milestone 1.9.0
 ([#508](https://github.com/knotrel/knotrel/pull/508)). The maintainer approved
-it with option (a) for Q1 and Q2. Replication is not available yet; the
-implementation is in progress, in the steps below.
+it with option (a) for Q1 and Q2. Implemented for 1.9.0, in the steps below.
 
-It amends four accepted decisions on replication, none of them implemented:
+It amends four accepted decisions on replication, none of them implemented at
+the time:
 
 - [ADR 0038](0038-per-graph-replication-protocol.md) decisions 3, 5 and 6, and
   INV-1 and INV-5;
@@ -309,7 +309,12 @@ step 4:
   lease does not count, because it refused the fetches itself.
 - **When a replica joins.** It must have caught up within the same 5 s, not
   only have confirmed the commit position. Otherwise a node that is down would
-  be added again whenever the log does not grow.
+  be added again whenever the log does not grow. At level `leader` having caught
+  up is enough (corrected on 2026-12-31): everything the leader syncs is
+  committed at once, so under constant writes a replica never has confirmed the
+  commit position when the leader looks, and it joined only by chance. No commit
+  counts on a member at that level, and a promotion asks for consent to lose
+  writes in any case.
 - **From the claim to the first answer.** A graph with replicas is withheld
   before its owner claims it, and answers 503 `replication_unavailable` until
   its commits go through the replicas and its whole log is committed. After a

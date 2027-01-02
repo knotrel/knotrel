@@ -17,7 +17,7 @@ use super::commit::Commits;
 use super::leader::{FetchDecision, InSyncSet};
 use super::members::{Start, lead};
 use super::network_tests::{IN_SYNC, change_at, n, names};
-use super::{CopyId, leader};
+use super::{AckLevel, CopyId, leader};
 use crate::ReplicationLimits;
 use crate::cluster::audit::{Kind, Outcome};
 use crate::migration::test_support::*;
@@ -41,7 +41,12 @@ fn fetch(commits: &Commits, node: &str, end: u64) {
 
 /// The change asked for: the node, and whether it joins.
 fn next(commits: &Commits) -> Option<(String, bool)> {
-    let change = commits.next_change(&names(&["n2", "n3"]), SHORT)?;
+    next_within(commits, SHORT)
+}
+
+/// As [`next`], for members that may lag for `lag`.
+fn next_within(commits: &Commits, lag: Duration) -> Option<(String, bool)> {
+    let change = commits.next_change(&names(&["n2", "n3"]), lag)?;
     Some((change.node.as_str().to_owned(), change.joins))
 }
 
@@ -82,23 +87,47 @@ fn a_replica_joins_when_it_has_everything_and_leaves_when_it_lags() {
 }
 
 /// Under constant writes a replica never has the newest record when it asks.
+///
+/// The writes go on for longer than `LAG`, and the pause between two of them
+/// is far shorter: a busy machine may sleep for much longer than it was asked.
 #[test]
 fn a_member_that_keeps_up_with_constant_writes_stays() {
+    const LAG: Duration = Duration::from_secs(2);
+    const PAUSE: Duration = Duration::from_millis(250);
     let commits = Commits::for_test(&["n1", "n2"], 4, 4);
     fetch(&commits, "n2", 4);
     for end in 5..15 {
-        std::thread::sleep(SHORT / 4);
+        std::thread::sleep(PAUSE);
         commits.synced_for_test(end);
         fetch(&commits, "n2", end - 1);
-        assert_eq!(next(&commits), None, "at {end}");
+        assert_eq!(next_within(&commits, LAG), None, "at {end}");
     }
     // One that stays at the same position does not keep up.
     for end in 15..25 {
-        std::thread::sleep(SHORT / 4);
+        std::thread::sleep(PAUSE);
         commits.synced_for_test(end);
         fetch(&commits, "n2", 14);
     }
-    assert_eq!(next(&commits), Some(("n2".to_owned(), false)));
+    let leaves = Some(("n2".to_owned(), false));
+    assert_eq!(next_within(&commits, LAG), leaves);
+}
+
+/// The same replica also joins, at level `leader`, where everything synced is
+/// committed at once.
+#[test]
+fn a_replica_that_keeps_up_with_constant_writes_joins_at_level_leader() {
+    let commits = Commits::for_test(&["n1"], 4, 4);
+    let alone = InSyncSet {
+        revision: Revision::new(2),
+        members: names(&["n1"]),
+    };
+    commits.observe_setting(alone, Some(AckLevel::Leader));
+    commits.synced_for_test(5);
+    fetch(&commits, "n2", 3);
+    assert_eq!(next(&commits), None, "n2 has not kept up yet");
+    commits.synced_for_test(6);
+    fetch(&commits, "n2", 5);
+    assert_eq!(next(&commits), Some(("n2".to_owned(), true)));
 }
 
 #[test]
@@ -180,8 +209,27 @@ impl Nodes {
         set.unwrap().in_sync
     }
 
+    /// Waits until `members` are in sync, also for the graph's owner.
     pub(super) async fn members_are(&self, members: &[&str]) {
         eventually(async || self.members().await == names(members)).await;
+        let entry = self.plane.connect().graph(self.graph()).await;
+        // The other one may not be running.
+        let second = entry.unwrap().unwrap().value.owner.as_str() == "n2";
+        let owner = if second { &self.n2 } else { &self.n1 };
+        self.members_on(owner.node(), members).await;
+    }
+
+    /// Waits until `members` are in sync for `owner`, which learns of a new one
+    /// just after the catalog has it, and may refuse writes until then.
+    pub(super) async fn members_on(&self, owner: &Node, members: &[&str]) {
+        let cluster = owner.cluster();
+        let mut others = names(members);
+        others.remove(cluster.node_id());
+        let known = async || {
+            let led = cluster.leading().get(&self.graph());
+            led.is_some_and(|led| led.status().0.in_sync == others)
+        };
+        eventually(known).await;
     }
 
     /// How many `event`s `n1` wrote as applied.

@@ -2,11 +2,12 @@
 //! decision 9): delete its graph, or adopt its disk.
 
 use axum::http::StatusCode;
-use knotrel_cluster::ControlPlane as _;
+use knotrel_cluster::{ControlPlane as _, Epoch};
+use knotrel_runtime::TenantId;
 use serde_json::json;
 
 use super::members_tests::Nodes;
-use super::network_tests::{IN_SYNC, names};
+use super::network_tests::IN_SYNC;
 use super::promote_tests::{ask, copy_of, promote, read, replicated, set_and_epoch, set_aside};
 use crate::migration::test_support::*;
 
@@ -61,7 +62,7 @@ async fn the_disk_of_a_lost_leader_is_adopted() {
     nodes.n1.restart_as("n3").await;
     let (status, body) = adopt(nodes.n1.node(), &nodes).await;
     assert_eq!(status, OK, "{body}");
-    eventually(async || set_and_epoch(&nodes).await.0.in_sync == names(&["n2", "n3"])).await;
+    nodes.members_are(&["n2", "n3"]).await;
     link(nodes.n1.node(), &nodes.id, 30).await;
     for source in [20, 30] {
         assert_eq!(
@@ -84,4 +85,48 @@ async fn a_disk_older_than_a_promotion_is_not_adopted() {
         (status, &body["code"]),
         (StatusCode::CONFLICT, &json!("adoption_refused"))
     );
+}
+
+/// Two requests read the entry of the lost leader: the claim of the one that
+/// comes second is refused, and must not stop the graph that the first serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_second_adoption_leaves_the_graph_served() {
+    let mut nodes = replicated(IN_SYNC).await;
+    nodes.n1.crash().await;
+    nodes.n1.restart_as("n3").await;
+    let entry = nodes.plane.connect().graph(nodes.graph()).await;
+    let entry = entry.unwrap().unwrap();
+    let (status, body) = adopt(nodes.n1.node(), &nodes).await;
+    assert_eq!(status, OK, "{body}");
+    nodes.members_are(&["n2", "n3"]).await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+
+    let cluster = nodes.n1.node().cluster();
+    let tenant = crate::cluster::runtime_tenant(&entry.value.tenant);
+    let second = cluster.adopt_lost(&tenant, entry.value.owner.clone(), &entry);
+    assert!(second.await.is_err());
+    eventually(async || read(&nodes, nodes.n1.node(), 20).await == (OK, json!(true))).await;
+    link(nodes.n1.node(), &nodes.id, 30).await;
+}
+
+/// The same before this node leads the graph with the claim that it got.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_on_its_way_does_not_forget_the_one_before_it() {
+    let nodes = replicated(IN_SYNC).await;
+    let (graph, node) = (nodes.graph(), nodes.n1.node());
+    let id = crate::graphs::graph_id(&nodes.id).unwrap();
+    let handle = node.service.runtime().get(&TenantId::local_default(), &id);
+    let handle = handle.unwrap();
+    let (leading, epoch) = (super::serve::Leading::default(), Epoch::new(7));
+    leading.withhold(&graph, &handle);
+    assert!(leading.to_lead().is_empty());
+    leading.claimed_knowing(&graph, epoch, None);
+    leading.withhold(&graph, &handle);
+    assert_eq!(leading.to_lead(), [(graph.clone(), epoch, None)]);
+    // Led now, with the other claim still on its way.
+    leading.settled(&graph, epoch);
+    assert!(leading.to_lead().is_empty() && leading.is_waiting(&graph));
+    leading.claimed_knowing(&graph, Epoch::new(8), None);
+    leading.settled(&graph, Epoch::new(8));
+    assert!(!leading.is_waiting(&graph));
 }

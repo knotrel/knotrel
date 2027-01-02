@@ -467,6 +467,7 @@ async fn create_unclaimed(node: &EtcdNode, graph: &GraphId) {
                 registration: registration.revision,
                 room: Room::UNBOUNDED,
             },
+            replica_set: None,
             now_ms: 0,
         })
         .await

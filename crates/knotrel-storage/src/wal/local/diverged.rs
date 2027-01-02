@@ -134,7 +134,7 @@ impl LocalLogStore {
                     .map_err(|e| WalError::io(IoOp::Open, &e))?;
                 let mut reader = SegmentReader::new(reader, segment.size, segment.base);
                 reader.header(&self.graph_id)?;
-                let mut stays = Segment::empty(segment.base, reader.position());
+                let mut stays = Segment::empty(segment.base, reader.position(), segment.epochs);
                 loop {
                     match reader.next(u64::from(self.options.max_record_bytes))? {
                         Next::End => break,

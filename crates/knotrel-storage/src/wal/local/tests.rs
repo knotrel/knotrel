@@ -325,6 +325,57 @@ fn corruption_outside_the_tail_is_refused() {
     assert!(matches!(read_all(&log, 0), Err(WalError::Corrupt { .. })));
 }
 
+/// A read starts near the position asked for: its cost does not grow with what
+/// the segment holds before, and it gives the same records from anywhere.
+#[test]
+fn a_read_does_not_go_through_the_segment_before_its_position() {
+    const COUNT: u64 = 300;
+    let options = LocalLogOptions::default();
+    for epoch in [0, 7] {
+        let large = |n: u64| LogRecord {
+            operations: vec![n as u8; 1000],
+            epoch,
+            ..record(n)
+        };
+        let dir = TestDir::new();
+        let log = LocalLogStore::create(&dir.0, "g", p(0), options).unwrap();
+        for n in 0..COUNT {
+            log.append(&large(n)).unwrap();
+        }
+        assert_eq!(read_all(&log, 0).unwrap(), [], "nothing is synced yet");
+        log.sync().unwrap();
+        let expected: Vec<LogRecord> = (0..COUNT).map(large).collect();
+        let check = |log: &LocalLogStore| {
+            assert_eq!(log.lock_state().last().marks.len(), 5);
+            for from in 0..=COUNT {
+                assert_eq!(read_all(log, from).unwrap(), expected[from as usize..]);
+            }
+        };
+        check(&log);
+        drop(log);
+        // The same after the log was opened again.
+        let (log, _) = LocalLogStore::open(&dir.0, "g", options).unwrap();
+        check(&log);
+
+        // Cut between two marks, and written on.
+        log.set_aside_after(p(200)).unwrap().unwrap();
+        assert_eq!(read_all(&log, 150).unwrap(), expected[150..200]);
+        for n in 200..COUNT {
+            log.append(&large(n)).unwrap();
+        }
+        log.sync().unwrap();
+        check(&log);
+
+        // What is before is not read: damage there is not noticed.
+        let file = &segment_files(&dir.0)[0];
+        let mut bytes = fs::read(file).unwrap();
+        bytes[500] ^= 1;
+        fs::write(file, &bytes).unwrap();
+        assert!(matches!(read_all(&log, 0), Err(WalError::Corrupt { .. })));
+        assert_eq!(read_all(&log, 299).unwrap(), expected[299..]);
+    }
+}
+
 #[test]
 fn leftover_temporary_segments_are_removed() {
     let dir = written(1, LocalLogOptions::default());

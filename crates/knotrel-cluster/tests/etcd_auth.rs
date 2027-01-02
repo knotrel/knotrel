@@ -383,6 +383,7 @@ impl Node {
                 creation: None,
                 tenant_max_graphs: None,
                 reservation: self.reservation_at(registration),
+                replica_set: None,
                 now_ms: NOW,
             })
             .await?;
